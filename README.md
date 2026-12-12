@@ -1,7 +1,4 @@
-<img width="1438" height="2343" alt="20261212_231342" src="https://github.com/user-attachments/assets/fc7adf35-4042-454b-b824-d61bfa837216" />
-<img width="1558" height="2347" alt="20261212_231338" src="https://github.com/user-attachments/assets/c354e508-5f6b-4779-9246-02a4d7593140" />
-<img width="1631" height="2539" alt="20261212_231335" src="https://github.com/user-attachments/assets/3e933efa-f435-4afb-aad2-86eb4f09c2e2" />
-# ESP32 Touchscreen Caravan/RV Monitoring Hub
+### ESP32 Touchscreen Caravan/RV Monitoring Hub
 
 An ESP32 touchscreen dashboard for monitoring sensors, climate, and privacy in a caravan or RV.
 
