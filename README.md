@@ -1,6 +1,6 @@
-# ESP32-2432S028R IoT Base
+# ESP32 Touchscreen Caravan/RV Monitoring Hub
 
-Firmware starter for the 2.8-inch ESP32-2432S028R "Cheap Yellow Display".
+An ESP32 touchscreen dashboard for monitoring sensors, climate, and privacy in a caravan or RV.
 
 ## Features
 
