@@ -13,6 +13,14 @@ Firmware for the ESP32-2432S028R 2.8-inch "Cheap Yellow Display" (CYD). It combi
 - Credential storage in NVS
 - HTTP status and configuration page
 
+## Screenshots
+
+<p align="center">
+  <img src="images/clock-page.jpg" alt="Clock page showing the time, date, and weekday" width="220">
+  <img src="images/ruuvi-sensors.jpg" alt="RuuviTag sensor readings on the dashboard" width="220">
+  <img src="images/protect-screen.jpg" alt="UniFi Protect privacy controls on the display" width="220">
+</p>
+
 ## Hardware
 
 This project assumes the common ESP32-2432S028R pinout:
