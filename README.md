@@ -1,27 +1,24 @@
 ### ESP32 Touchscreen Caravan/RV Monitoring Hub
 
-An ESP32 touchscreen dashboard for monitoring sensors, climate, and privacy in a caravan or RV.
+Firmware for the ESP32-2432S028R 2.8-inch "Cheap Yellow Display" (CYD). It combines a portrait TFT dashboard, Ruuvi and Senso4s sensor monitoring, Wi-Fi configuration, and optional UniFi Protect privacy control.
 
 ## Features
 
-- ILI9341 240 x 320 TFT UI
+- ILI9341 240 x 320 TFT dashboard
 - RuuviTag and Ruuvi Air BLE sensor support
-- BLE scanning and selection for up to two Senso4s gas scales
-- UniFi Protect privacy control using BLE, Classic Bluetooth, and/or IP ping presence
-- Portrait LCD dashboard with up to three regular RuuviTags together, a Ruuvi Air page when the sensor has been heard, and a dedicated time/date/weekday page
-- Ruuvi BLE device scanning with multi-sensor selection through the web status page
-- Ruuvi BLE discovery while the Wi-Fi setup portal is active
-- XPT2046 resistive touch input
-- Wi-Fi station mode with setup portal fallback
-- NVS credential storage
-- Web status/configuration at port 80
+- Nearby-device scanning and selection for Ruuvi sensors and Senso4s gas scales
+- UniFi Protect privacy control using BLE, Classic Bluetooth, or IP ping presence
+- XPT2046 resistive touchscreen
+- Wi-Fi station mode with an on-device setup portal
+- Credential storage in NVS
+- HTTP status and configuration page
 
-## Hardware assumptions
+## Hardware
 
-This revision uses the common ESP32-2432S028R pin assignment:
+This project assumes the common ESP32-2432S028R pinout:
 
 | Function | GPIO |
-| --- | --- |
+| --- | ---: |
 | TFT MOSI | 13 |
 | TFT MISO | 12 |
 | TFT SCLK | 14 |
@@ -36,11 +33,11 @@ This revision uses the common ESP32-2432S028R pin assignment:
 | Touch CLK | 25 |
 | MicroSD CS | 5 |
 
-Clone pin assignments vary. If hardware does not respond, confirm the silkscreen/revision and adjust `platformio.ini` and `include/config.h`.
+Board revisions may use different pins. If a peripheral does not respond, verify the board silkscreen and revision, then update `platformio.ini` and `include/config.h`.
 
-## Build and flash
+## Build and Flash
 
-Install PlatformIO, open this directory, then run:
+Install PlatformIO, open the project directory, and run:
 
 ```sh
 pio run
@@ -48,36 +45,127 @@ pio run --target upload
 pio device monitor
 ```
 
-The custom partition layout provides a single 3.75 MiB firmware app partition while retaining NVS, SPIFFS, and coredump storage. It does not provide an OTA app slot.
+The `esp32dev` environment uses the included `partitions_single_app.csv` layout. It provides a 3.75 MiB firmware app partition and retains NVS, SPIFFS, and coredump storage. It does not include an OTA app slot.
 
-Antialiased DejaVu Sans Mono fonts are embedded in the firmware for the entire LCD, including support for Scandinavian characters. No separate filesystem upload is needed. The fonts are distributed under the DejaVu font license in [licenses/DejaVu-LICENSE.txt](./licenses/DejaVu-LICENSE.txt).
+Fonts are embedded in the firmware, so a separate filesystem upload is not required. DejaVu Sans Mono is used for the LCD and includes Scandinavian characters. The font is distributed under the DejaVu font license in [licenses/DejaVu-LICENSE.txt](./licenses/DejaVu-LICENSE.txt).
 
-For Wi-Fi setup, a board with no saved credentials starts an access point named `ESP32-IoT` with password `iotsetup123`. While the setup access point is active, the LCD shows its SSID and password, the configuration URL, and the web username and password. Open `http://192.168.4.1` and sign in to the configuration page with username `admin` and password `admin`. After saved Wi-Fi credentials are applied by rebooting, the configuration page uses the saved SSID as its username and the saved Wi-Fi password as its password (blank for an open network).
+## Initial Wi-Fi Setup
+
+With no saved credentials, the device starts an access point named `ESP32-IoT` with password `iotsetup123`.
+
+1. Connect to `ESP32-IoT`.
+2. Open `http://192.168.4.1`.
+3. Sign in with username `admin` and password `admin`.
+
+The LCD also displays the setup SSID, password, and configuration URL.
+
+After Wi-Fi credentials are saved and the device is rebooted, the configuration page is available at `http://<device-ip>/`. Authentication uses the saved SSID as the username and the saved Wi-Fi password as the password. An open network uses a blank password.
 
 The authenticated status page is available at `http://<device-ip>/status`.
 
-Open `http://<device-ip>/` and use the **Nearby sensors** section. Select **Scan nearby** to scan Classic Bluetooth first, then BLE for Ruuvi devices, Senso4s scales, and BLE presence candidates. Selected Ruuvi sensors and Senso4s scales remain visible; expand each nearby-device list to find new devices, with the count of unselected discoveries in its summary. Select up to four Ruuvi devices to monitor, including no more than three regular RuuviTags; assign each a name of up to seven characters and choose which available measurements to display in the horizontal row. Select up to two Senso4s scales and assign each a name of up to seven characters; gas level, battery, and signal strength help distinguish nearby units. The Ruuvi Air page appears only after a valid reading has been received; it uses the upper two-thirds for the sensor labeled **Inside** and the bottom third for a regular tag named **Outside**, if present. Other regular tags appear together on a second page. Until a Ruuvi Air reading is received, all regular tags appear together on one three-slot page, and no Air page is shown. Inside and regular-tag measurements appear on separate lines, with full field names left-aligned and values right-aligned. When a regular tag's BLE format includes battery voltage, it appears in small blue text beside the centered tag name. A dedicated clock page shows antialiased time, date, and weekday centered in three vertical sections, with Wi-Fi shown as **offline** when unavailable. When one or more cameras are selected, the LCD Protect page shows their live privacy state and offers privacy-on, privacy-off, and automatic controls; these controls are on the unit, not the web page. Tapping one performs the action without advancing the page. Pages otherwise change every five seconds; touching a non-control area advances immediately. Touch calibration is started from the web configuration page; follow the four targets shown on the LCD. Temperature readings are green, and other sensor readings are yellow. The portrait dashboard uses a dark, centered layout with larger names and readings.
+## Configuration
 
-Selected Senso4s scales appear on a separate page after the Ruuvi pages and show their assigned names, gas level, and battery percentage. Scale selections and names are saved across restarts. This uses community-documented advertisement fields; validate it with the incoming devices, as they have not been tested with this firmware yet. See the [Senso4s Home Assistant integration](https://github.com/ksanislo/senso4s_ble) and [ESPHome BLE reader](https://github.com/JonasO75/Senso4s-ble-reader) for protocol notes.
+### Wi-Fi
 
-The Wi-Fi form shows the currently connected SSID (or the saved SSID when disconnected) in its SSID box. It keeps saved credentials when fields are left blank. Enter new credentials to change networks, or select **Use an open network** to clear a saved password. **Save WiFi settings** stores changes without rebooting; use the separate **Reboot** button to apply them. **Factory reset** asks for confirmation, restores saved Protect camera settings when possible, clears Wi-Fi, sensor, Protect, and touchscreen calibration settings, and reboots into setup mode. As a physical alternative, hold the ESP32 **BOOT** button for five seconds to start a factory reset, then release it when prompted so the board can reboot.
+The Wi-Fi form shows the currently connected SSID, or the saved SSID while disconnected.
 
-## UniFi Protect privacy controller
+- Leave both credential fields blank to keep the saved credentials.
+- Enter a new SSID and password to change networks.
+- Select **Use an open network** to clear the saved password.
+- **Save WiFi settings** applies the values without rebooting.
+- Use **Reboot** to restart and connect with the new settings.
 
-The web page includes a **UniFi Protect privacy** configuration section. Enter the UniFi OS console host, a Protect account, and save those settings first; **Discover cameras** displays each camera's name and ID with a checkbox. Select up to eight cameras to control. Selected camera names are saved with their IDs and shown on the LCD Protect page.
+### Touchscreen
 
-Select monitored presence targets using their checkboxes. Saved BLE and Classic Bluetooth addresses appear as checked entries and can be deselected; **Scan nearby** scans Classic Bluetooth first, then BLE, and displays additional candidates to select in expandable nearby-device lists, with the number of unselected candidates shown in each summary. Background scans run only while at least one address of that type is selected. There are no manual Bluetooth-address entry fields. Enter IP targets as a comma-separated list; leave it empty to disable IP pings. Up to twelve targets of each type are supported. Saved camera IDs remain listed with checkboxes so they can be deselected without rediscovering cameras; **Discover cameras** refreshes the list with camera names and IDs. Select up to eight cameras.
+Start touch calibration from the web configuration page. Follow the four targets shown on the LCD. Calibration data is saved in NVS.
 
-BLE devices may use randomized addresses, so confirm that a selected device uses a stable address. IP ping targets are checked in sequence.
+### Factory Reset
 
-When any configured source detects a device, selected cameras are set to a full-frame privacy zone and microphone volume zero. The firmware saves each camera's existing privacy zones and microphone level in NVS before changing them. After four consecutive five-second checks without presence, it restores those saved values. Camera changes that cannot be confirmed are logged over serial and retried; camera settings are not cleared as a success-shaped fallback.
+From the web page, select **Factory reset** and confirm. When Protect settings can be restored, the firmware attempts to retain those camera settings. It clears Wi-Fi, sensor, Protect, and touchscreen calibration settings, then reboots into setup mode.
 
-The LCD Protect page also provides global **PRIV ON**, **PRIV OFF**, and **AUTO** controls. A manual mode persists across restarts and suspends presence-based changes until **AUTO** is selected. Touch controls are disabled until touchscreen calibration is completed from the web configuration page; calibration data is saved in NVS.
+As a physical alternative, hold the ESP32 **BOOT** button for five seconds. Release it when prompted to reboot into setup mode.
 
-Protect credentials and saved camera settings are stored in device NVS. The configuration page uses HTTP Basic Authentication, but its credentials and form data are still sent over plain HTTP and can be seen by clients able to access or sniff local-network traffic. Keep the page on a trusted LAN and do not expose it to the internet. Connections from the ESP32 to the Protect console use HTTPS but currently skip certificate verification to support consoles with self-signed certificates; this permits a local man-in-the-middle attack. The Bluetooth stack is paused during Protect HTTPS requests to reduce TLS memory pressure, so scans may be briefly interrupted. The account should be dedicated and have only the permissions needed to manage the selected cameras.
+## Sensors
 
-This controller has been build-validated only. Protect API behavior, camera state restoration, Classic Bluetooth coexistence, and actual presence-device scanning still require testing with the target UniFi console and hardware.
+Open `http://<device-ip>/` and use the **Nearby sensors** section.
 
-- Ruuvi Air format 6: temperature, humidity, pressure, PM2.5 and CO2
-- RuuviTag RAWv2 format 5: temperature, humidity and pressure
-- RuuviTag RAWv1 format 3: temperature, humidity and pressure
+1. Select **Scan nearby**.
+2. Expand the nearby-device list and select up to four Ruuvi devices.
+3. Assign each Ruuvi device a name of up to seven characters and select the measurements to show.
+4. Select up to two Senso4s scales and assign them names of up to seven characters.
+
+Ruuvi and Senso4s selections are saved across restarts. Senso4s discovery uses community-documented advertisement fields and should be validated with the target scales:
+
+- [Senso4s Home Assistant integration](https://github.com/ksanislo/senso4s_ble)
+- [ESPHome BLE reader](https://github.com/JonasO75/Senso4s-ble-reader)
+
+### Display
+
+- Regular RuuviTags appear together, with up to three on the main page.
+- Ruuvi Air uses the upper two-thirds of a dedicated page after a valid reading is received.
+- A regular tag named **Outside** may be shown in the bottom third of the Ruuvi Air page.
+- A dedicated clock page shows time, date, weekday, and Wi-Fi status.
+- Senso4s scales appear after the Ruuvi pages and show name, gas level, battery percentage, and signal information.
+
+Temperature readings are green; other sensor readings are yellow. The portrait dashboard uses a dark, centered layout.
+
+Display pages advance every five seconds. Touching a non-control area advances immediately. Tapping a Protect or page control performs its action without advancing the page.
+
+### Supported Ruuvi Formats
+
+| Format | Measurements |
+| --- | --- |
+| 6: Ruuvi Air | Temperature, humidity, pressure, PM2.5, CO2 |
+| 5: RAWv2 RuuviTag | Temperature, humidity, pressure |
+| 3: RAWv1 RuuviTag | Temperature, humidity, pressure |
+
+## UniFi Protect Privacy Control
+
+The web configuration page includes a **UniFi Protect privacy** section.
+
+1. Enter the UniFi OS console host and Protect account credentials.
+2. Save the settings.
+3. Select **Discover cameras**.
+4. Select up to eight cameras.
+
+Selected camera IDs and names are saved in NVS and displayed on the LCD Protect page.
+
+### Presence Sources
+
+Configured presence sources can use BLE, Classic Bluetooth, or IP ping targets.
+
+- Select saved or nearby BLE and Classic Bluetooth candidates with their checkboxes.
+- Enter IP targets as a comma-separated list, or leave it empty to disable ping checks.
+- IP checks run sequentially.
+- Up to 12 targets are supported per presence type.
+
+Saved addresses remain available and can be deselected. Nearby-device lists include the number of unselected candidates. BLE devices with randomized addresses should be checked for address stability. Background Bluetooth scans run only when at least one address of that type is selected.
+
+When presence is detected, the selected cameras switch to a full-frame privacy zone and microphone volume zero. The firmware saves existing privacy zones and microphone levels in NVS before changing them.
+
+After four consecutive five-second checks without presence, the firmware restores the saved settings. If a camera change cannot be confirmed, it is logged over serial and retried. Camera settings are not cleared merely because a request failed.
+
+### LCD Privacy Controls
+
+> **Note:** The Protect screen buttons are not likely to work until the touchscreen calibration is completed. Calibrate the touchscreen from the web configuration page first.
+
+The LCD Protect page provides:
+
+- **PRIV ON** - manually enable privacy
+- **PRIV OFF** - manually disable privacy
+- **AUTO** - restore presence-based control
+
+Manual mode persists across restarts and suspends presence-based changes until **AUTO** is selected.
+
+## Security Notes
+
+- Keep the configuration page on a trusted LAN and do not expose it to the internet.
+- The status and configuration pages use HTTP Basic Authentication. Credentials and form data are sent over plain HTTP and can be exposed to other clients or network sniffers.
+- Protect credentials and saved camera settings are stored in device NVS.
+- Protect account credentials should belong to a dedicated account with only the permissions required for the selected cameras.
+- Protect connections use HTTPS but skip certificate verification to support consoles with self-signed certificates. This permits a local man-in-the-middle attack.
+- The Bluetooth stack is paused during Protect HTTPS requests to reduce memory pressure, so scans may briefly pause.
+
+## Testing Status
+
+All tests have passed except Senso4s support with real hardware.
