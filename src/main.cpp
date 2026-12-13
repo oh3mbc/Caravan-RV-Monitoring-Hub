@@ -25,10 +25,12 @@ bool portalMode = false;
 bool touchWasDown = false;
 bool touchEventHandled = false;
 unsigned long touchPressStartedAt = 0;
+unsigned long bootAddressUntil = 0;
 bool bootButtonHeld = false;
 bool bootButtonResetTriggered = false;
 unsigned long bootButtonHeldSince = 0;
 constexpr int MAX_MONITORED_RUUVI = 4;
+constexpr unsigned long BOOT_ADDRESS_DISPLAY_MS = 5000;
 constexpr int MAX_SENSO4S_DEVICES = 2;
 constexpr int MAX_DISCOVERED_SENSO4S = 20;
 constexpr int MAX_SENSO4S_CANDIDATES =
@@ -300,6 +302,7 @@ static void drawRuuviRows();
 static void drawProtectPage();
 static void drawTouchCalibrationPage();
 static void drawSetupPortalPage();
+static void drawBootingAddressScreen();
 static void refreshProtectCameraStatuses();
 static void beginTouchCalibration();
 static bool mapTouchPoint(const TS_Point& point, int& x, int& y);
@@ -669,7 +672,19 @@ static void drawSetupPortalPage() {
   drawPortalCredential("Pass", password, y + 2);
 }
 
+static void drawBootingAddressScreen() {
+  String ip = portalMode ? WiFi.softAPIP().toString()
+                         : WiFi.localIP().toString();
+  display.fillScreen(TFT_BLACK);
+  drawDisplayText("Booting", 120, 130, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText("http://", 120, 178,
+                  PanelMono16, TFT_CYAN, MC_DATUM);
+  drawDisplayText(ip, 120, 215,
+                  PanelMono24, TFT_CYAN, MC_DATUM);
+}
+
 static void drawRuuviRows() {
+  if (bootAddressUntil != 0 && millis() < bootAddressUntil) return;
   if (touchCalibrationActive) {
     drawTouchCalibrationPage();
     return;
@@ -931,7 +946,7 @@ static void handleTouchPoint(const TS_Point& point) {
 }
 
 static void refreshProtectCameraStatuses() {
-  if (portalMode || touchCalibrationActive) return;
+  if (portalMode || touchCalibrationActive || bootAddressUntil != 0) return;
 
   int cameraCount = protectPrivacy.controlledCameraCount();
   if (protectStatusCameraCount != cameraCount) {
@@ -1723,6 +1738,7 @@ void startPortal() {
   portalMode = true;
   WiFi.mode(WIFI_AP);
   WiFi.softAP(Config::AP_SSID, Config::AP_PASSWORD);
+  drawBootingAddressScreen();
   BLEDevice::init("");
   bleScan = BLEDevice::getScan();
   Serial.println("Open http://192.168.4.1");
@@ -1811,6 +1827,7 @@ void connectWifi() {
     startPortal();
   } else {
     Serial.printf("Connected: %s\n", WiFi.localIP().toString().c_str());
+    drawBootingAddressScreen();
   }
 }
 
@@ -1842,6 +1859,11 @@ void setup() {
   }
   protectPrivacy.begin();
   drawLiveStatus();
+  if (portalMode || WiFi.status() == WL_CONNECTED) {
+    bootAddressUntil = millis() + BOOT_ADDRESS_DISPLAY_MS;
+    lastDisplayPageChange = bootAddressUntil;
+    drawBootingAddressScreen();
+  }
 }
 
 void loop() {
@@ -1855,8 +1877,9 @@ void loop() {
     if (!touchWasDown) {
       touchWasDown = true;
       touchPressStartedAt = millis();
+      touchEventHandled = bootAddressUntil != 0;
     }
-    if (!touchEventHandled &&
+    if (!touchEventHandled && bootAddressUntil == 0 &&
         millis() - touchPressStartedAt >= 20) {
       TS_Point point = stableTouchPoint();
       if (point.z > 20) {
@@ -1864,6 +1887,12 @@ void loop() {
         touchEventHandled = true;
       }
     }
+  }
+
+  if (bootAddressUntil != 0 && millis() >= bootAddressUntil) {
+    bootAddressUntil = 0;
+    lastDisplayPageChange = millis();
+    drawRuuviRows();
   }
 
   server.handleClient();
@@ -1886,12 +1915,14 @@ void loop() {
   protectPrivacy.loop();
   refreshProtectCameraStatuses();
 
-  if (!portalMode && !touchCalibrationActive && displayPageCount() > 1 &&
+  if (!portalMode && !touchCalibrationActive && bootAddressUntil == 0 &&
+      displayPageCount() > 1 &&
       millis() - lastDisplayPageChange >= Config::DISPLAY_PAGE_MS) {
     advanceDisplayPage();
   }
 
-  if (!portalMode && millis() - lastClockCheck >= 1000) {
+  if (!portalMode && bootAddressUntil == 0 &&
+      millis() - lastClockCheck >= 1000) {
     lastClockCheck = millis();
     int clockPage = clockPageIndex();
     if (displayPageIndex == clockPage) {

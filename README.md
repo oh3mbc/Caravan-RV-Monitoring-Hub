@@ -79,6 +79,8 @@ The Wi-Fi form shows the currently connected SSID, or the saved SSID while disco
 
 Start touch calibration from the web configuration page. Follow the four targets shown on the LCD. Calibration data is saved in NVS.
 
+At startup, the LCD shows the configuration address beneath **Booting** once the device has a Wi-Fi address. The address remains visible briefly before the normal screen appears. In setup mode this is the access point address; after connecting to Wi-Fi it is the device's local IP address.
+
 ### Factory Reset
 
 From the web page, select **Factory reset** and confirm. When Protect settings can be restored, the firmware attempts to retain those camera settings. It clears Wi-Fi, sensor, Protect, and touchscreen calibration settings, then reboots into setup mode.
