@@ -10,6 +10,7 @@
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+#include <math.h>
 
 #include "config.h"
 #include "display_fonts.h"
@@ -31,12 +32,14 @@ bool bootButtonResetTriggered = false;
 unsigned long bootButtonHeldSince = 0;
 constexpr int MAX_MONITORED_RUUVI = 4;
 constexpr unsigned long BOOT_ADDRESS_DISPLAY_MS = 5000;
+constexpr uint32_t RUUVI_DISCOVERY_SCAN_SECONDS = 5;
 constexpr int MAX_SENSO4S_DEVICES = 2;
 constexpr int MAX_DISCOVERED_SENSO4S = 20;
 constexpr int MAX_SENSO4S_CANDIDATES =
   MAX_DISCOVERED_SENSO4S + MAX_SENSO4S_DEVICES;
 constexpr int MAX_DISCOVERED_BLE_DEVICES = 32;
 constexpr int MAX_PROTECT_CAMERAS = 8;
+constexpr int PROTECT_CAMERAS_PER_PAGE = 4;
 constexpr size_t MAX_RUUVI_NAME_LENGTH = 7;
 unsigned long lastRuuviScan = 0;
 unsigned long lastTimeSync = 0;
@@ -56,6 +59,7 @@ int discoveredRuuviCount = 0;
 String monitoredRuuvies[MAX_MONITORED_RUUVI];
 String monitoredRuuviNames[MAX_MONITORED_RUUVI];
 uint8_t monitoredRuuviMasks[MAX_MONITORED_RUUVI] = {};
+uint8_t monitoredAirDisplayMasks[MAX_MONITORED_RUUVI] = {};
 uint8_t monitoredRuuviFormats[MAX_MONITORED_RUUVI] = {};
 int monitoredRuuviCount = 0;
 int monitoredRuuviIndex = 0;
@@ -67,6 +71,7 @@ String monitoredSenso4sNames[MAX_SENSO4S_DEVICES];
 int monitoredSenso4sCount = 0;
 int discoveredSenso4sCount = 0;
 BLEScan* bleScan = nullptr;
+bool ruuviDiscoveryScanReady = false;
 struct DiscoveredBleDevice {
   String address;
   String name;
@@ -103,6 +108,12 @@ constexpr uint8_t FIELD_PM25 = 1 << 3;
 constexpr uint8_t FIELD_CO2 = 1 << 4;
 constexpr uint8_t CORE_FIELDS = FIELD_TEMPERATURE | FIELD_HUMIDITY | FIELD_PRESSURE;
 constexpr uint8_t AIR_FIELDS = CORE_FIELDS | FIELD_PM25 | FIELD_CO2;
+constexpr uint8_t AIR_DISPLAY_SCORE = 1 << 0;
+constexpr uint8_t AIR_DISPLAY_VOC = 1 << 1;
+constexpr uint8_t AIR_DISPLAY_NOX = 1 << 2;
+constexpr uint8_t AIR_DISPLAY_ABS_HUMIDITY = 1 << 3;
+constexpr uint8_t AIR_DISPLAY_DEFAULT = AIR_DISPLAY_SCORE | AIR_DISPLAY_VOC |
+  AIR_DISPLAY_NOX | AIR_DISPLAY_ABS_HUMIDITY;
 
 struct RuuviReading {
   float temperature = 0;
@@ -110,6 +121,8 @@ struct RuuviReading {
   float pm25 = -1;
   uint32_t pressure = 0;
   uint16_t co2 = 0xffff;
+  uint16_t vocIndex = 0xffff;
+  uint16_t noxIndex = 0xffff;
   uint16_t batteryVoltageMv = 0;
   uint8_t format = 0;
   bool batteryAvailable = false;
@@ -200,20 +213,18 @@ static int findHeardInsideRuuvi() {
   return -1;
 }
 
-static int findOutsideRuuvi() {
-  for (int i = 0; i < monitoredRuuviCount; i++) {
-    if (monitoredRuuviFormats[i] != 6 &&
-        monitoredRuuviNames[i].equalsIgnoreCase("Outside")) return i;
-  }
-  return -1;
+static bool isDefaultAirName(const String& name) {
+  return name.isEmpty() || name.equalsIgnoreCase("Ruuvi Air") ||
+    (name.length() == 5 && name.startsWith("Tag ") &&
+     name[4] >= '1' && name[4] <= '4');
 }
 
-static int countOtherRuuvies(int insideIndex, int outsideIndex) {
-  int count = 0;
-  for (int i = 0; i < monitoredRuuviCount; i++) {
-    if (i != insideIndex && i != outsideIndex) count++;
+static String ruuviDisplayName(int index) {
+  String name = monitoredRuuviNames[index];
+  if (monitoredRuuviFormats[index] == 6 && isDefaultAirName(name)) {
+    return "Ruuvi Air";
   }
-  return count;
+  return name.isEmpty() ? "Tag " + String(index + 1) : name;
 }
 
 static int countRegularRuuvies() {
@@ -229,8 +240,7 @@ static int ruuviSensorPageCount() {
   if (insideIndex < 0) {
     return countRegularRuuvies() > 0 ? 1 : 0;
   }
-  int outsideIndex = findOutsideRuuvi();
-  return 1 + (countOtherRuuvies(insideIndex, outsideIndex) > 0 ? 1 : 0);
+  return 1 + (countRegularRuuvies() > 0 ? 1 : 0);
 }
 
 static int sensorPageCount() {
@@ -241,16 +251,23 @@ static bool hasControlledCameras() {
   return protectPrivacy.controlledCameraCount() > 0;
 }
 
+static int protectPageCount() {
+  int cameraCount = protectPrivacy.controlledCameraCount();
+  if (cameraCount > MAX_PROTECT_CAMERAS) cameraCount = MAX_PROTECT_CAMERAS;
+  return (cameraCount + PROTECT_CAMERAS_PER_PAGE - 1) /
+    PROTECT_CAMERAS_PER_PAGE;
+}
+
 static int protectPageIndex() {
   return hasControlledCameras() ? sensorPageCount() : -1;
 }
 
 static int clockPageIndex() {
-  return sensorPageCount() + (hasControlledCameras() ? 1 : 0);
+  return sensorPageCount() + protectPageCount();
 }
 
 static int displayPageCount() {
-  return sensorPageCount() + (hasControlledCameras() ? 2 : 1);
+  return sensorPageCount() + protectPageCount() + 1;
 }
 
 static uint8_t primaryFieldFor(const RuuviReading& reading, uint8_t mask) {
@@ -268,7 +285,7 @@ static String measurementText(uint8_t field, const RuuviReading& reading) {
     case FIELD_TEMPERATURE: return String(reading.temperature, 1) + "C";
     case FIELD_HUMIDITY: return String(reading.humidity, 1) + "%";
     case FIELD_PRESSURE: return String(reading.pressure / 100) + "hPa";
-    case FIELD_PM25: return String(reading.pm25, 1) + " PM";
+    case FIELD_PM25: return String(reading.pm25, 1) + " µg/m³";
     case FIELD_CO2: return String(reading.co2) + " ppm";
     default: return "";
   }
@@ -472,7 +489,7 @@ static void drawSensorSegment(int index, int centerY) {
     }
   }
 
-  drawDisplayText(monitoredRuuviNames[index], 120, centerY - 38,
+  drawDisplayText(ruuviDisplayName(index), 120, centerY - 38,
                   PanelMono20, TFT_WHITE, MC_DATUM);
   if (reading.batteryAvailable) {
     drawDisplayText(String(reading.batteryVoltageMv / 1000.0f, 2) + "V",
@@ -489,36 +506,163 @@ static void drawSensorSegment(int index, int centerY) {
     int y = centerY - 14 + i * 27;
     drawDisplayText(measurementName(field), 16, y, PanelMono16,
                     TFT_LIGHTGREY, ML_DATUM);
-    drawDisplayText(measurementText(field, reading), 224, y, PanelMono20,
+    drawDisplayText(measurementText(field, reading), 224, y, PanelMono24,
                     field == FIELD_TEMPERATURE ? TFT_GREEN : TFT_YELLOW, MR_DATUM);
   }
 }
 
-static void drawInsidePanel(int airIndex) {
-  const RuuviReading& reading = ruuviReadings[airIndex];
-  uint8_t mask = monitoredRuuviMasks[airIndex];
+static int indoorAirQualityScore(const RuuviReading& reading) {
+  if (reading.pm25 < 0 || reading.co2 == 0xffff) return -1;
 
-  drawDisplayText("Inside", 120, 29, PanelMono24, TFT_WHITE, MC_DATUM);
+  float pm25 = reading.pm25;
+  if (pm25 < 0) pm25 = 0;
+  if (pm25 > 60) pm25 = 60;
+  float co2 = reading.co2;
+  if (co2 < 420) co2 = 420;
+  if (co2 > 2300) co2 = 2300;
 
-  uint8_t fields[] = {
-    FIELD_TEMPERATURE, FIELD_HUMIDITY, FIELD_PRESSURE, FIELD_PM25, FIELD_CO2
-  };
-  uint8_t visibleFields[5];
-  int fieldCount = 0;
-  for (uint8_t field : fields) {
-    if ((mask & field) && measurementAvailable(field, reading)) {
-      visibleFields[fieldCount++] = field;
+  float particulateDelta = pm25 * (100.0f / 60.0f);
+  float carbonDioxideDelta = (co2 - 420.0f) * (100.0f / 1880.0f);
+  float score = 100.0f - sqrtf(
+    particulateDelta * particulateDelta +
+    carbonDioxideDelta * carbonDioxideDelta);
+  if (score < 0) score = 0;
+  if (score > 100) score = 100;
+  return (int)lroundf(score);
+}
+
+static uint16_t indoorAirQualityColor(int score) {
+  if (score < 0) score = 0;
+  if (score > 100) score = 100;
+  uint8_t red = (uint8_t)(255 - (score * 255 / 100));
+  uint8_t green = (uint8_t)(score * 255 / 100);
+  return display.color565(red, green, 0);
+}
+
+static float absoluteHumidity(const RuuviReading& reading) {
+  if (reading.temperature <= -100 || reading.temperature > 100 ||
+      reading.humidity < 0 || reading.humidity > 100) return -1;
+  float saturationPressure = 6.112f * expf(
+    (17.67f * reading.temperature) / (reading.temperature + 243.5f));
+  return 216.7f * (reading.humidity / 100.0f * saturationPressure) /
+    (273.15f + reading.temperature);
+}
+
+static void drawAirReadingRow(int row, int firstY, int rowHeight,
+                              const char* label, const String& value,
+                              uint16_t valueColor, const uint8_t* valueFont) {
+  int y = firstY + row * rowHeight;
+  drawDisplayText(label, 12, y, PanelMono16, TFT_LIGHTGREY, ML_DATUM);
+  drawDisplayText(value, 228, y, valueFont, valueColor, MR_DATUM);
+  display.drawFastHLine(8, y + rowHeight / 2, 224,
+                        display.color565(35, 44, 45));
+}
+
+static void drawAirQualityScore(int score) {
+  const uint32_t arcStart = 45;
+  const uint32_t arcEnd = 315;
+  const uint16_t trackColor = display.color565(35, 44, 45);
+  uint16_t scoreColor = score >= 0
+    ? indoorAirQualityColor(score)
+    : TFT_YELLOW;
+
+  display.drawSmoothArc(120, 88, 30, 24, arcStart, arcEnd,
+                        trackColor, TFT_BLACK, true);
+  if (score >= 0) {
+    uint32_t filledEnd = arcStart + ((uint32_t)score * 270) / 100;
+    for (int i = 0; i < score; i++) {
+      uint32_t segmentStart = arcStart + ((uint32_t)i * 270) / 100;
+      uint32_t segmentEnd = arcStart + ((uint32_t)(i + 1) * 270) / 100;
+      if (i + 1 < score) segmentEnd++;
+      if (segmentEnd > filledEnd) segmentEnd = filledEnd;
+      int colorScore = i * 100 / 99;
+      display.drawSmoothArc(120, 88, 30, 24, segmentStart, segmentEnd,
+                            indoorAirQualityColor(colorScore), TFT_BLACK, true);
     }
   }
 
-  int firstY = 120 - ((fieldCount > 0 ? fieldCount - 1 : 0) * 30) / 2;
-  for (int i = 0; i < fieldCount; i++) {
-    uint8_t field = visibleFields[i];
-    int y = firstY + i * 30;
-    drawDisplayText(measurementName(field), 16, y, PanelMono16,
-                    TFT_LIGHTGREY, ML_DATUM);
-    drawDisplayText(measurementText(field, reading), 224, y, PanelMono24,
-                    field == FIELD_TEMPERATURE ? TFT_GREEN : TFT_YELLOW, MR_DATUM);
+  String scoreText = score >= 0 ? String(score) : "N/A";
+  drawDisplayText(scoreText, 120, 86, PanelMono20, scoreColor, MC_DATUM);
+  const char* grade = score >= 90 ? "Excellent"
+    : score >= 80 ? "Good"
+    : score >= 50 ? "Moderate"
+    : score >= 10 ? "Poor"
+    : score >= 0 ? "Very Poor"
+    : "Score N/A";
+  drawDisplayText(grade, 120, 126, PanelMono16, scoreColor, MC_DATUM);
+}
+
+static void drawInsidePanel(int airIndex) {
+  const RuuviReading& reading = ruuviReadings[airIndex];
+  uint8_t airDisplayMask = monitoredAirDisplayMasks[airIndex];
+  bool showScore = (airDisplayMask & AIR_DISPLAY_SCORE) != 0;
+  drawDisplayText("Air quality", 120, 15, PanelMono24, TFT_WHITE, MC_DATUM);
+  drawDisplayText(ruuviDisplayName(airIndex), 120, 37, PanelMono16,
+                  display.color565(90, 205, 190), MC_DATUM);
+  if (showScore) drawAirQualityScore(indoorAirQualityScore(reading));
+
+  float absHumidity = absoluteHumidity(reading);
+  String absoluteHumidityText = absHumidity >= 0
+    ? String(absHumidity, 0) + " g/m³"
+    : "--";
+  const uint8_t fields[] = {
+    FIELD_TEMPERATURE, FIELD_HUMIDITY, FIELD_PRESSURE, FIELD_PM25, FIELD_CO2
+  };
+  int rowCount = 0;
+  for (uint8_t field : fields) {
+    if (monitoredRuuviMasks[airIndex] & field) rowCount++;
+  }
+  if (airDisplayMask & AIR_DISPLAY_VOC) rowCount++;
+  if (airDisplayMask & AIR_DISPLAY_NOX) rowCount++;
+  if (airDisplayMask & AIR_DISPLAY_ABS_HUMIDITY) rowCount++;
+
+  int firstListY = showScore ? 148 : 80;
+  int lastListY = 288;
+  int firstY = rowCount > 1
+    ? firstListY
+    : (firstListY + lastListY) / 2;
+  int rowHeight = rowCount > 1
+    ? (lastListY - firstListY) / (rowCount - 1)
+    : 32;
+  if (rowHeight > 32) rowHeight = 32;
+  const uint8_t* valueFont = rowHeight >= 27 ? PanelMono24 : PanelMono20;
+  int row = 0;
+  for (uint8_t field : fields) {
+    if (!(monitoredRuuviMasks[airIndex] & field)) continue;
+    String value = "--";
+    if (field == FIELD_TEMPERATURE) {
+      value = String(reading.temperature, 1) + " °C";
+    } else if (field == FIELD_HUMIDITY) {
+      value = String(reading.humidity, 0) + "%";
+    } else if (field == FIELD_PRESSURE && reading.pressure != 0) {
+      value = String(reading.pressure / 100) + " hPa";
+    } else if (field == FIELD_PM25 && reading.pm25 >= 0) {
+      value = String(reading.pm25, 1) + " µg/m³";
+    } else if (field == FIELD_CO2 && reading.co2 != 0xffff) {
+      value = String(reading.co2) + " ppm";
+    }
+    drawAirReadingRow(row++, firstY, rowHeight,
+                      measurementName(field), value,
+                      field == FIELD_TEMPERATURE ? TFT_GREEN : TFT_YELLOW,
+                      valueFont);
+  }
+  if (airDisplayMask & AIR_DISPLAY_VOC) {
+    String value = reading.vocIndex != 0xffff
+      ? String(reading.vocIndex)
+      : "--";
+    drawAirReadingRow(row++, firstY, rowHeight, "VOC index", value,
+                      TFT_WHITE, valueFont);
+  }
+  if (airDisplayMask & AIR_DISPLAY_NOX) {
+    String value = reading.noxIndex != 0xffff
+      ? String(reading.noxIndex)
+      : "--";
+    drawAirReadingRow(row++, firstY, rowHeight, "NOx index", value,
+                      TFT_WHITE, valueFont);
+  }
+  if (airDisplayMask & AIR_DISPLAY_ABS_HUMIDITY) {
+    drawAirReadingRow(row, firstY, rowHeight, "Abs. humidity",
+                      absoluteHumidityText, TFT_WHITE, valueFont);
   }
 }
 
@@ -551,38 +695,51 @@ static void drawProtectPage() {
   display.drawFastHLine(8, 56, 224, TFT_DARKGREY);
 
   int cameraCount = protectPrivacy.controlledCameraCount();
+  if (cameraCount > MAX_PROTECT_CAMERAS) cameraCount = MAX_PROTECT_CAMERAS;
+  int pageCount = protectPageCount();
+  int cameraPage = displayPageIndex - protectPageIndex();
+  if (cameraPage < 0 || cameraPage >= pageCount) cameraPage = 0;
+  int firstCamera = cameraPage * PROTECT_CAMERAS_PER_PAGE;
   if (cameraCount == 0) {
     drawDisplayText("No cameras selected", 120, 105,
                     PanelMono16, TFT_LIGHTGREY, MC_DATUM);
+  } else if (pageCount > 1) {
+    drawDisplayText("Tap list for more", 120, 63,
+                    PanelMono16, TFT_CYAN, MC_DATUM);
   }
-  for (int i = 0; i < cameraCount && i < MAX_PROTECT_CAMERAS; i++) {
+  int visibleCount = cameraCount - firstCamera;
+  if (visibleCount > PROTECT_CAMERAS_PER_PAGE) {
+    visibleCount = PROTECT_CAMERAS_PER_PAGE;
+  }
+  for (int row = 0; row < visibleCount; row++) {
+    int i = firstCamera + row;
     String name = protectCameraNames[i].isEmpty()
       ? protectPrivacy.controlledCameraId(i)
       : protectCameraNames[i];
-    if (name.isEmpty()) name = "Camera " + String(i + 1);
-    name = truncateUtf8(name, 13);
+    if (name.isEmpty()) name = "Camera";
+    name = truncateUtf8(name, 17);
 
-    String state = "WAIT";
+    String state = "WAITING";
     uint16_t stateColor = TFT_YELLOW;
     if (protectCameraStatuses[i].startsWith("Privacy on")) {
-      state = "ON";
-      stateColor = TFT_RED;
+      state = "PRIVACY ON";
+      stateColor = display.color565(80, 220, 110);
     } else if (protectCameraStatuses[i].startsWith("Privacy off")) {
-      state = "OFF";
-      stateColor = TFT_GREEN;
+      state = "PRIVACY OFF";
+      stateColor = display.color565(64, 144, 255);
     } else if (protectCameraStatuses[i].startsWith("Mixed state")) {
-      state = "MIXED";
+      state = "MIXED STATE";
       stateColor = TFT_ORANGE;
     } else if (protectCameraStatuses[i].startsWith("Status unavailable") ||
                protectCameraStatuses[i].startsWith("Status incomplete")) {
-      state = "ERR";
+      state = "UNAVAILABLE";
       stateColor = TFT_RED;
     }
 
-    int rowY = 68 + i * 20;
-    drawDisplayText(String(i + 1) + " " + name, 8, rowY,
-                    PanelMono16, TFT_WHITE, ML_DATUM);
-    drawDisplayText(state, 232, rowY, PanelMono16, stateColor, MR_DATUM);
+    int rowY = 78 + row * 37;
+    drawDisplayText(name, 120, rowY, PanelMono16, TFT_WHITE, MC_DATUM);
+    drawDisplayText(state, 120, rowY + 18,
+                    PanelMono24, stateColor, MC_DATUM);
   }
 
   if (!protectActionMessage.isEmpty()) {
@@ -696,12 +853,13 @@ static void drawRuuviRows() {
   display.setTextSize(1);
   display.fillScreen(TFT_BLACK);
   int insideIndex = findHeardInsideRuuvi();
-  int outsideIndex = insideIndex >= 0 ? findOutsideRuuvi() : -1;
   int ruuviPageCount = ruuviSensorPageCount();
   int protectPage = protectPageIndex();
   int clockPage = clockPageIndex();
   if (displayPageIndex < 0 || displayPageIndex >= displayPageCount()) displayPageIndex = 0;
-  if (displayPageIndex == protectPage) {
+  if (protectPage >= 0 &&
+      displayPageIndex >= protectPage &&
+      displayPageIndex < clockPage) {
     drawProtectPage();
     return;
   }
@@ -717,7 +875,6 @@ static void drawRuuviRows() {
   if (displayPageIndex == 0) {
     if (insideIndex >= 0) {
       drawInsidePanel(insideIndex);
-      if (outsideIndex >= 0) drawSensorSegment(outsideIndex, 266);
     } else {
       int row = 0;
       for (int i = 0; i < monitoredRuuviCount; i++) {
@@ -732,7 +889,7 @@ static void drawRuuviRows() {
 
   int row = 0;
   for (int i = 0; i < monitoredRuuviCount; i++) {
-    if (i == insideIndex || i == outsideIndex) continue;
+    if (i == insideIndex || monitoredRuuviFormats[i] == 6) continue;
     int sectionCenter = ((row * 2 + 1) * 320) / 6;
     drawSensorSegment(i, sectionCenter);
     row++;
@@ -884,7 +1041,10 @@ static void handleTouchPoint(const TS_Point& point) {
   }
   if (portalMode) return;
 
-  if (displayPageIndex == protectPageIndex()) {
+  int protectPage = protectPageIndex();
+  if (protectPage >= 0 &&
+      displayPageIndex >= protectPage &&
+      displayPageIndex < clockPageIndex()) {
     if (!touchCalibrated) return;
     int x = 0;
     int y = 0;
@@ -930,6 +1090,13 @@ static void handleTouchPoint(const TS_Point& point) {
         }
       }
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
+    } else if (protectPageCount() > 1 && y < 232) {
+      int nextPage = displayPageIndex + 1;
+      if (nextPage >= clockPageIndex()) nextPage = protectPageIndex();
+      displayPageIndex = nextPage;
+      lastDisplayPageChange = millis();
+      drawProtectPage();
+      return;
     } else {
       advanceDisplayPage();
       return;
@@ -960,7 +1127,9 @@ static void refreshProtectCameraStatuses() {
     if (displayPageIndex >= displayPageCount()) displayPageIndex = 0;
     drawRuuviRows();
   }
-  if (cameraCount == 0 || displayPageIndex != protectPageIndex()) return;
+  if (cameraCount == 0 ||
+      displayPageIndex < protectPageIndex() ||
+      displayPageIndex >= clockPageIndex()) return;
 
   unsigned long now = millis();
   if (static_cast<int32_t>(now - nextProtectStatusUpdate) < 0) return;
@@ -978,7 +1147,6 @@ static void refreshProtectCameraStatuses() {
   protectStatusIndex++;
   unsigned long refreshedAt = millis();
   nextProtectStatusUpdate = refreshedAt + 5000;
-  lastDisplayPageChange = refreshedAt;
   if (protectStatusIndex >= cameraCount) {
     protectStatusIndex = 0;
     nextProtectStatusUpdate = refreshedAt + 30000;
@@ -1016,7 +1184,7 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
   if (readingIndex < 0) return;
   RuuviReading& reading = ruuviReadings[readingIndex];
 
-  std::string data = device.getManufacturerData();
+  String data = device.getManufacturerData();
   if (data.length() < 4 || (uint8_t)data[0] != 0x99 || (uint8_t)data[1] != 0x04) return;
   uint8_t format = (uint8_t)data[2];
   if (format != 3 && format != 5 && format != 6) return;
@@ -1024,18 +1192,22 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
   reading.batteryAvailable = false;
   monitoredRuuviFormats[readingIndex] = format;
 
-  if (format == 6 && data.length() >= 18) {
+  if (format == 6 && data.length() >= 22) {
     int16_t rawTemperature = ((uint8_t)data[3] << 8) | (uint8_t)data[4];
     uint16_t rawHumidity = ((uint8_t)data[5] << 8) | (uint8_t)data[6];
-    uint32_t rawPressure = ((uint8_t)data[7] << 24) | ((uint8_t)data[8] << 16) |
-                           ((uint8_t)data[9] << 8) | (uint8_t)data[10];
-    uint16_t rawPm25 = ((uint8_t)data[14] << 8) | (uint8_t)data[15];
-    uint16_t rawCo2 = ((uint8_t)data[16] << 8) | (uint8_t)data[17];
+    uint16_t rawPressure = ((uint8_t)data[7] << 8) | (uint8_t)data[8];
+    uint16_t rawPm25 = ((uint8_t)data[9] << 8) | (uint8_t)data[10];
+    uint16_t rawCo2 = ((uint8_t)data[11] << 8) | (uint8_t)data[12];
+    uint8_t flags = (uint8_t)data[18];
+    uint16_t rawVoc = ((uint8_t)data[13] << 1) | ((flags >> 6) & 0x01);
+    uint16_t rawNox = ((uint8_t)data[14] << 1) | ((flags >> 7) & 0x01);
     if (rawTemperature != 0x8000) reading.temperature = rawTemperature * 0.005f;
     if (rawHumidity != 0xffff) reading.humidity = rawHumidity * 0.0025f;
-    if (rawPressure != 0xffffffff) reading.pressure = rawPressure + 50000;
-    if (rawPm25 != 0xffff) reading.pm25 = rawPm25 * 0.1f;
-    if (rawCo2 != 0xffff) reading.co2 = rawCo2;
+    if (rawPressure != 0xffff) reading.pressure = rawPressure + 50000;
+    reading.pm25 = rawPm25 == 0xffff ? -1 : rawPm25 * 0.1f;
+    reading.co2 = rawCo2;
+    reading.vocIndex = rawVoc == 0x01ff ? 0xffff : rawVoc;
+    reading.noxIndex = rawNox == 0x01ff ? 0xffff : rawNox;
     reading.valid = true;
   } else if (format == 5 && data.length() >= 18) {
     int16_t rawTemperature = ((uint8_t)data[3] << 8) | (uint8_t)data[4];
@@ -1052,6 +1224,8 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
     }
     reading.pm25 = -1;
     reading.co2 = 0xffff;
+    reading.vocIndex = 0xffff;
+    reading.noxIndex = 0xffff;
     reading.valid = true;
   } else if (format == 3 && data.length() >= 14) {
     reading.temperature = (uint8_t)data[4] + (uint8_t)data[5] / 100.0f;
@@ -1067,6 +1241,8 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
     }
     reading.pm25 = -1;
     reading.co2 = 0xffff;
+    reading.vocIndex = 0xffff;
+    reading.noxIndex = 0xffff;
     reading.valid = true;
   }
 }
@@ -1074,7 +1250,7 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
 static void decodeSenso4s(BLEAdvertisedDevice& device, bool discoveryOnly) {
   if (!device.haveManufacturerData()) return;
 
-  std::string data = device.getManufacturerData();
+  String data = device.getManufacturerData();
   if (data.length() < 14 || (uint8_t)data[0] != 0xcc ||
       (uint8_t)data[1] != 0x09) return;
 
@@ -1111,12 +1287,8 @@ static void decodeSenso4s(BLEAdvertisedDevice& device, bool discoveryOnly) {
   if (monitoredIndex >= 0) monitoredSenso4sReadings[monitoredIndex] = reading;
 }
 
-static void scanRuuvi(bool discoveryOnly) {
-  if (bleScan == nullptr) bleScan = BLEDevice::getScan();
-  bleScan->setActiveScan(true);
-  bleScan->setInterval(100);
-  bleScan->setWindow(99);
-  BLEScanResults results = bleScan->start(discoveryOnly ? 15 : 3, false);
+static void processRuuviScanResults(BLEScanResults& results,
+                                    bool discoveryOnly) {
   if (discoveryOnly) discoveredRuuviCount = 0;
   if (discoveryOnly) discoveredSenso4sCount = 0;
   if (discoveryOnly) discoveredBleDeviceCount = 0;
@@ -1138,7 +1310,7 @@ static void scanRuuvi(bool discoveryOnly) {
     }
     decodeSenso4s(device, discoveryOnly);
     if (discoveryOnly && device.haveManufacturerData() && discoveredRuuviCount < 10) {
-      std::string data = device.getManufacturerData();
+      String data = device.getManufacturerData();
       if (data.length() >= 3 && (uint8_t)data[0] == 0x99 && (uint8_t)data[1] == 0x04) {
         uint8_t format = (uint8_t)data[2];
         if (format != 3 && format != 5 && format != 6) continue;
@@ -1164,6 +1336,26 @@ static void scanRuuvi(bool discoveryOnly) {
   if (!discoveryOnly) lastRuuviScan = millis();
 }
 
+static bool refreshBleScan() {
+  if (!BLEDevice::getInitialized()) return false;
+  bleScan = BLEDevice::getScan();
+  return bleScan != nullptr;
+}
+
+static void scanRuuvi(bool discoveryOnly) {
+  if (!refreshBleScan()) {
+    Serial.println("BLE scan skipped because Bluetooth is not initialized");
+    lastRuuviScan = millis();
+    protectPrivacy.bleScanComplete();
+    return;
+  }
+  bleScan->setActiveScan(true);
+  bleScan->setInterval(100);
+  bleScan->setWindow(99);
+  BLEScanResults* results = bleScan->start(3, false);
+  processRuuviScanResults(*results, discoveryOnly);
+}
+
 void handleRoot() {
   if (!authenticateWebConfig(server)) return;
   buildRuuviCandidates();
@@ -1178,7 +1370,13 @@ void handleRoot() {
     uint8_t format = configRuuviFormats[i];
     uint8_t available = fieldsForFormat(format);
     uint8_t selectedFields = selected ? monitoredRuuviMasks[monitoredIndex] : available;
-    String name = selected ? monitoredRuuviNames[monitoredIndex] : "Tag " + String(i + 1);
+    uint8_t selectedAirFields = selected
+      ? monitoredAirDisplayMasks[monitoredIndex]
+      : AIR_DISPLAY_DEFAULT;
+    String name = selected
+      ? monitoredRuuviNames[monitoredIndex]
+      : (format == 6 ? "" : "Tag " + String(i + 1));
+    if (format == 6 && isDefaultAirName(name)) name = "";
     String ruuviCandidateHtml = "<fieldset><legend>" + mac + " (format " + String(format) + ")</legend>"
       "<input type='hidden' name='mac" + index + "' value='" + mac + "'>"
       "<input type='hidden' name='format" + index + "' value='" + String(format) + "'>"
@@ -1186,7 +1384,8 @@ void handleRoot() {
       (selected ? " checked" : "") + "> Monitor</label><br>"
       "<label>Name <input name='name" + index + "' maxlength='" +
       String(MAX_RUUVI_NAME_LENGTH) + "' value='" +
-      escapeHtml(name) + "'></label><span>Measurements to display:</span>"
+      escapeHtml(name) + "'" + (format == 6 ? " placeholder='Ruuvi Air'" : "") +
+      "></label><span>Measurements to display:</span>"
       "<div class='measurement-options'>";
     auto addField = [&](uint8_t bit, const char* field, const char* label) {
       if (!(available & bit)) return;
@@ -1200,6 +1399,20 @@ void handleRoot() {
     addField(FIELD_PRESSURE, "pressure", "Pressure");
     addField(FIELD_PM25, "pm25", "PM2.5");
     addField(FIELD_CO2, "co2", "CO2");
+    if (format == 6) {
+      auto addAirField = [&](uint8_t bit, const char* field,
+                             const char* label) {
+        ruuviCandidateHtml += "<label class='measurement-option'><input type='checkbox' name='" +
+          String(field) + index + "' value='1'" +
+          ((selectedAirFields & bit) ? " checked" : "") + "> " +
+          label + "</label> ";
+      };
+      addAirField(AIR_DISPLAY_SCORE, "airscore", "Air quality score");
+      addAirField(AIR_DISPLAY_VOC, "voc", "VOC index");
+      addAirField(AIR_DISPLAY_NOX, "nox", "NOx index");
+      addAirField(AIR_DISPLAY_ABS_HUMIDITY, "abshumidity",
+                  "Absolute humidity");
+    }
     ruuviCandidateHtml += "</div></fieldset>";
     String& targetList = selected ? selectedRuuviList : nearbyRuuviList;
     targetList += ruuviCandidateHtml;
@@ -1299,12 +1512,17 @@ void handleRoot() {
   bleCandidatesHtml += "</div></details>";
 
   String currentSsid = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : configuredSsid;
-  String html = F(
+  String protectHtml = protectPrivacy.settingsHtml(bleCandidatesHtml);
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.send(200, "text/html", "");
+  server.sendContent(String(F(
     "<!doctype html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<meta name='color-scheme' content='light'>"
-    "<title>Ruuvi LCD setup</title><style>");
-  html += F(R"CSS(
+    "<title>Ruuvi LCD setup</title><style>")));
+  server.sendContent_P(PSTR(R"CSS(
     :root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#17212b;background:#eef2f6}
     *{box-sizing:border-box}
     body{margin:0;background:linear-gradient(145deg,#f7f9fc,#e8eef4);line-height:1.5}
@@ -1338,11 +1556,13 @@ void handleRoot() {
     summary{color:#28525a;font-weight:650;cursor:pointer}
     small{color:#64737d}
     @media(max-width:560px){.page{padding:20px 12px 36px}form{padding:16px;border-radius:13px}button{width:100%;margin:.4rem 0}}
-  )CSS");
-  html +=
+  )CSS"));
+  server.sendContent(String(F(
     "</style></head><body><main class='page'>"
     "<header class='page-header'><div class='eyebrow'>ESP32 sensor dashboard</div>"
-    "<h1>Nearby sensors</h1><p>Manage sensors, privacy presence, and network settings.</p></header>"
+    "<h1>Nearby sensors</h1><p>Manage sensors, privacy presence, and network settings.</p>"
+    "</header>")));
+  server.sendContent(String(F(
     "<button type='button' onclick='scanNearby(this)'>Scan nearby (Classic Bluetooth, then BLE)</button>"
     "<p id='nearby-scan-status'></p>"
     "<script>async function scanNearby(button){"
@@ -1358,15 +1578,32 @@ void handleRoot() {
     "if(!complete)throw new Error('Classic Bluetooth scan timed out.');"
     "status.textContent='Scanning BLE...';"
     "const ble=await fetch('/ruuvi/scan');if(!ble.ok)throw new Error(await ble.text());"
-    "location.reload()}catch(e){status.textContent=e.message;button.disabled=false}}"
+    "const bleStarted=Date.now();let bleComplete=false;"
+    "while(Date.now()-bleStarted<20000){"
+    "await new Promise(resolve=>setTimeout(resolve,500));"
+    "const response=await fetch('/ruuvi/scan-status');"
+    "if(!response.ok)throw new Error(await response.text());"
+    "const result=await response.json();if(!result.scanning){bleComplete=true;break}}"
+    "if(!bleComplete)throw new Error('BLE scan timed out.');"
+    "const page=await fetch('/',{cache:'no-store'});"
+    "if(!page.ok)throw new Error('Could not reload settings page: '+page.status);"
+    "const markup=await page.text();"
+    "if(!markup.includes('</main></body></html>'))"
+    "throw new Error('Settings page response was incomplete.');"
+    "window.location.replace('/?refresh='+Date.now())"
+    "}catch(e){status.textContent=e.message;button.disabled=false}}"
     "</script>"
     "<form action='/ruuvi' method='post'>"
     "<h3>Ruuvi sensors</h3>"
-    "<p>Choose up to four devices (maximum three regular tags), names, and measurements. Expand nearby devices to add sensors.</p>" + ruuviList +
+    "<p>Choose up to four devices (maximum three regular tags), names, and measurements. Expand nearby devices to add sensors.</p>")));
+  server.sendContent(ruuviList);
+  server.sendContent(String(F(
     "<h3>Senso4s scales</h3>"
-    "<p>Select up to two scales and assign each a name. Expand nearby scales to add them; signal strength helps identify nearby units.</p>" + senso4sList +
-    "<button type='submit'>Save sensor settings</button></form>"
-    + protectPrivacy.settingsHtml(bleCandidatesHtml) +
+    "<p>Select up to two scales and assign each a name. Expand nearby scales to add them; signal strength helps identify nearby units.</p>")));
+  server.sendContent(senso4sList);
+  server.sendContent(String(F("<button type='submit'>Save sensor settings</button></form>")));
+  server.sendContent(protectHtml);
+  server.sendContent(String(F(
     "<form action='/touch/calibrate' method='post'>"
     "<h3>LCD touchscreen</h3>"
     "<p>Start calibration here, then touch the four targets shown on the LCD.</p>"
@@ -1374,7 +1611,9 @@ void handleRoot() {
     "<h2>Wi-Fi setup</h2>"
     "<form action='/wifi' method='post'>"
     "<p>Leave fields blank to keep the saved credentials.</p>"
-    "<label>SSID<br><input name='ssid' value='" + escapeHtml(currentSsid) +
+    "<label>SSID<br><input name='ssid' value='")));
+  server.sendContent(escapeHtml(currentSsid));
+  server.sendContent(String(F(
     "' placeholder='SSID'></label><br>"
     "<label>Password<br><input name='password' type='password' placeholder='Use saved password'></label><br>"
     "<label><input name='clear_password' type='checkbox' value='1'> Use an open network</label><br><br>"
@@ -1385,8 +1624,8 @@ void handleRoot() {
     "<form action='/system/factory-reset' method='post' "
     "onsubmit=\"return confirm('Factory reset erases all saved settings and reboots the device. Continue?');\">"
     "<button class='danger' type='submit'>Factory reset</button></form>"
-    "</main></body></html>";
-  server.send(200, "text/html", html);
+    "</main></body></html>")));
+  server.sendContent("");
 }
 
 void handleWifi() {
@@ -1507,6 +1746,7 @@ void handleRuuvi() {
   String newMacs[MAX_MONITORED_RUUVI];
   String newNames[MAX_MONITORED_RUUVI];
   uint8_t newMasks[MAX_MONITORED_RUUVI] = {};
+  uint8_t newAirDisplayMasks[MAX_MONITORED_RUUVI] = {};
   uint8_t newFormats[MAX_MONITORED_RUUVI] = {};
   String newSenso4sIdentifiers[MAX_SENSO4S_DEVICES];
   String newSenso4sNames[MAX_SENSO4S_DEVICES];
@@ -1545,19 +1785,34 @@ void handleRuuvi() {
     if (server.hasArg("pm25" + index)) mask |= FIELD_PM25;
     if (server.hasArg("co2" + index)) mask |= FIELD_CO2;
     mask &= available;
-    if (mask == 0) {
-      server.send(400, "text/plain", "Select at least one measurement for each monitored tag");
+    uint8_t airDisplayMask = 0;
+    if (format == 6) {
+      if (server.hasArg("airscore" + index)) airDisplayMask |= AIR_DISPLAY_SCORE;
+      if (server.hasArg("voc" + index)) airDisplayMask |= AIR_DISPLAY_VOC;
+      if (server.hasArg("nox" + index)) airDisplayMask |= AIR_DISPLAY_NOX;
+      if (server.hasArg("abshumidity" + index)) {
+        airDisplayMask |= AIR_DISPLAY_ABS_HUMIDITY;
+      }
+    }
+    if (mask == 0 && airDisplayMask == 0) {
+      server.send(400, "text/plain",
+                  "Select at least one display item for each monitored sensor");
       return;
     }
 
     String name = server.hasArg("name" + index) ? server.arg("name" + index) : "";
     name.trim();
-    if (name.isEmpty()) name = "Tag " + String(newCount + 1);
-    name = truncateUtf8(name, MAX_RUUVI_NAME_LENGTH);
+    if (format == 6 && isDefaultAirName(name)) {
+      name = "";
+    } else if (name.isEmpty()) {
+      name = "Tag " + String(newCount + 1);
+    }
+    if (!name.isEmpty()) name = truncateUtf8(name, MAX_RUUVI_NAME_LENGTH);
 
     newMacs[newCount] = mac;
     newNames[newCount] = name;
     newMasks[newCount] = mask;
+    newAirDisplayMasks[newCount] = airDisplayMask;
     newFormats[newCount] = format;
     newCount++;
   }
@@ -1605,6 +1860,7 @@ void handleRuuvi() {
     monitoredRuuvies[i] = newMacs[i];
     monitoredRuuviNames[i] = newNames[i];
     monitoredRuuviMasks[i] = newMasks[i];
+    monitoredAirDisplayMasks[i] = newAirDisplayMasks[i];
     monitoredRuuviFormats[i] = newFormats[i];
   }
   ruuviMac = monitoredRuuviCount > 0 ? monitoredRuuvies[0] : "";
@@ -1641,6 +1897,8 @@ void handleRuuvi() {
     preferences.putString(("mac" + String(i)).c_str(), monitoredRuuvies[i]);
     preferences.putString(("name" + String(i)).c_str(), monitoredRuuviNames[i]);
     preferences.putUChar(("mask" + String(i)).c_str(), monitoredRuuviMasks[i]);
+    preferences.putUChar(("airmask" + String(i)).c_str(),
+                         monitoredAirDisplayMasks[i]);
     preferences.putUChar(("format" + String(i)).c_str(), monitoredRuuviFormats[i]);
   }
   preferences.putString("ruuvi_mac", ruuviMac);
@@ -1667,9 +1925,36 @@ void handleRuuviScan() {
                 "{\"error\":\"Classic Bluetooth scan is running\"}");
     return;
   }
-  scanRuuvi(true);
-  drawRuuviRows();
-  String json = "{\"devices\":[";
+  if (!refreshBleScan()) {
+    server.send(503, "application/json",
+                "{\"error\":\"Bluetooth is not initialized\"}");
+    return;
+  }
+  bleScan->setActiveScan(true);
+  bleScan->setInterval(100);
+  bleScan->setWindow(99);
+  ruuviDiscoveryScanReady = false;
+  BLEScanResults* results =
+    bleScan->start(RUUVI_DISCOVERY_SCAN_SECONDS, false);
+  if (results == nullptr) {
+    server.send(502, "application/json",
+                "{\"error\":\"BLE scan returned no results\"}");
+    return;
+  }
+  processRuuviScanResults(*results, true);
+  ruuviDiscoveryScanReady = true;
+  server.send(200, "application/json", "{\"scanning\":false}");
+}
+
+void handleRuuviScanStatus() {
+  if (!authenticateWebConfig(server)) return;
+  if (!ruuviDiscoveryScanReady) {
+    server.send(409, "application/json",
+                "{\"error\":\"No BLE discovery scan has completed\"}");
+    return;
+  }
+
+  String json = "{\"scanning\":false,\"devices\":[";
   for (int i = 0; i < discoveredRuuviCount; i++) {
     if (i > 0) json += ",";
     json += "\"" + discoveredRuuvies[i] + "\"";
@@ -1708,6 +1993,8 @@ void handleStatus() {
     ",\"pressure\":" + String(reading.pressure) +
     ",\"pm25\":" + String(reading.pm25, 1) +
     ",\"co2\":" + String(reading.co2) +
+    ",\"voc\":" + String(reading.vocIndex) +
+    ",\"nox\":" + String(reading.noxIndex) +
     ",\"discovered_count\":" + String(discoveredRuuviCount) + "}");
 }
 
@@ -1728,6 +2015,7 @@ void setupWebServer() {
   server.on("/system/factory-reset", HTTP_POST, handleFactoryReset);
   server.on("/ruuvi", HTTP_POST, handleRuuvi);
   server.on("/ruuvi/scan", HTTP_GET, handleRuuviScan);
+  server.on("/ruuvi/scan-status", HTTP_GET, handleRuuviScanStatus);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/touch/calibrate", HTTP_POST, handleTouchCalibration);
   protectPrivacy.registerRoutes(server);
@@ -1779,6 +2067,10 @@ void connectWifi() {
     monitoredRuuviMasks[target] = preferences.getUChar(
       ("mask" + index).c_str(), fieldsForFormat(format));
     monitoredRuuviMasks[target] &= fieldsForFormat(format);
+    monitoredAirDisplayMasks[target] = format == 6
+      ? preferences.getUChar(("airmask" + index).c_str(), AIR_DISPLAY_DEFAULT)
+      : 0;
+    monitoredAirDisplayMasks[target] &= AIR_DISPLAY_DEFAULT;
     if (format != 6) regularCount++;
   }
   ruuviMac = monitoredRuuviCount > 0 ? monitoredRuuvies[0] : "";

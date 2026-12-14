@@ -1831,7 +1831,43 @@ bool ProtectPrivacy::setCameraPrivacy(const String& cameraId, bool enable) {
 
 bool ProtectPrivacy::restoreCamera(const String& cameraId) {
   int index = snapshotIndex(cameraId);
-  if (index < 0) return true;
+  if (index < 0) {
+    String cameraResponse;
+    if (!getCamera(cameraId, cameraResponse)) return false;
+
+    StaticJsonDocument<64> filter;
+    filter["privacyZones"] = true;
+    filter["micVolume"] = true;
+    DynamicJsonDocument camera(8192);
+    DeserializationError parseError = deserializeJson(
+      camera, cameraResponse, DeserializationOption::Filter(filter));
+    if (parseError) {
+      Serial.printf("Protect: cannot parse %s without saved settings (%s)\n",
+                    cameraId.c_str(), parseError.c_str());
+      return false;
+    }
+    if (!camera["privacyZones"].is<JsonArray>() ||
+        !camera.containsKey("micVolume")) {
+      Serial.printf("Protect: cannot restore %s without saved settings; "
+                    "camera state is incomplete\n", cameraId.c_str());
+      return false;
+    }
+
+    int micVolume = camera["micVolume"] | -1;
+    if (micVolume < 0) {
+      Serial.printf("Protect: cannot restore %s without saved settings; "
+                    "microphone volume is invalid\n", cameraId.c_str());
+      return false;
+    }
+    JsonArray zones = camera["privacyZones"].as<JsonArray>();
+    if (zones.size() == 0 && micVolume > 0) return true;
+
+    Serial.printf("Protect: no saved settings for %s; clearing privacy "
+                  "zones and setting microphone volume to 100\n",
+                  cameraId.c_str());
+    return patchCamera(cameraId,
+      "{\"privacyZones\":[],\"micVolume\":100}");
+  }
 
   preferences_.begin("protect", true);
   String suffix = String(index);

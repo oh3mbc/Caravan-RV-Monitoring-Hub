@@ -22,6 +22,6 @@ inline constexpr uint32_t SERIAL_BAUD = 115200;
 inline constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
 inline constexpr uint32_t RUUVI_SCAN_MS = 30000;
 inline constexpr uint32_t TIME_SYNC_MS = 7200000;
-inline constexpr uint32_t DISPLAY_PAGE_MS = 5000;
+inline constexpr uint32_t DISPLAY_PAGE_MS = 10000;
 inline constexpr uint32_t FACTORY_RESET_HOLD_MS = 5000;
 }

@@ -69,7 +69,8 @@ The LCD also displays the setup SSID, password, and configuration URL.
 
 After Wi-Fi credentials are saved and the device is rebooted, the configuration page is available at `http://<device-ip>/`. Authentication uses the saved SSID as the username and the saved Wi-Fi password as the password. An open network uses a blank password.
 
-The authenticated status page is available at `http://<device-ip>/status`.
+The authenticated status endpoint is available at `http://<device-ip>/status`.
+Ruuvi readings are shown on the LCD; the web interface is for sensor and device configuration.
 
 ## Configuration
 
@@ -111,21 +112,22 @@ Ruuvi and Senso4s selections are saved across restarts. Senso4s discovery uses c
 
 ### Display
 
-- Regular RuuviTags appear together, with up to three on the main page.
-- Ruuvi Air uses the upper two-thirds of a dedicated page after a valid reading is received.
-- A regular tag named **Outside** may be shown in the bottom third of the Ruuvi Air page.
+- Up to three regular RuuviTags appear together on their own page.
+- After a valid reading is received, Ruuvi Air has a separate full-screen page showing its selected measurements and, optionally, the air-quality score with an arc that gradients from red at 0 to green at 100; it is not shown when no Ruuvi Air is detected.
+- The Ruuvi Air page uses the configured sensor name, or **Ruuvi Air** if no name is given. Regular tags, including one named **Outside**, remain on their own page.
+- Ruuvi Air measurement order matches regular tags: temperature, humidity, pressure, PM2.5, CO2, followed by VOC, NOx, and absolute humidity. Choose measurements and the score in the web settings.
 - A dedicated clock page shows time, date, weekday, and Wi-Fi status.
 - Senso4s scales appear after the Ruuvi pages and show name, gas level, battery percentage, and signal information.
 
 Temperature readings are green; other sensor readings are yellow. The portrait dashboard uses a dark, centered layout.
 
-Display pages advance every five seconds. Touching a non-control area advances immediately. Tapping a Protect or page control performs its action without advancing the page.
+Display pages advance every ten seconds. Touching a non-control area advances immediately. Tapping a Protect or page control performs its action without advancing the page.
 
 ### Supported Ruuvi Formats
 
 | Format | Measurements |
 | --- | --- |
-| 6: Ruuvi Air | Temperature, humidity, pressure, PM2.5, CO2 |
+| 6: Ruuvi Air | Temperature, humidity, pressure, PM2.5 (µg/m³), CO2 (ppm), VOC index, NOx index |
 | 5: RAWv2 RuuviTag | Temperature, humidity, pressure |
 | 3: RAWv1 RuuviTag | Temperature, humidity, pressure |
 
@@ -154,6 +156,7 @@ Saved addresses remain available and can be deselected. Nearby-device lists incl
 When presence is detected, the selected cameras switch to a full-frame privacy zone and microphone volume zero. The firmware saves existing privacy zones and microphone levels in NVS before changing them.
 
 After four consecutive five-second checks without presence, the firmware restores the saved settings. If a camera change cannot be confirmed, it is logged over serial and retried. Camera settings are not cleared merely because a request failed.
+If privacy was already active before the firmware saved the camera's original settings, turning privacy off clears its privacy zones and sets microphone volume to 100%.
 
 ### LCD Privacy Controls
 
@@ -161,6 +164,7 @@ After four consecutive five-second checks without presence, the firmware restore
 
 The LCD Protect page provides:
 
+- Camera names and larger privacy statuses on separate lines; **PRIVACY ON** is green and **PRIVACY OFF** is blue. Up to four cameras are shown per page; extra cameras appear on additional rotating pages, and tapping the list advances to the next camera page.
 - **PRIV ON** - manually enable privacy
 - **PRIV OFF** - manually disable privacy
 - **AUTO** - restore presence-based control
