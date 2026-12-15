@@ -39,7 +39,7 @@ constexpr int MAX_SENSO4S_CANDIDATES =
   MAX_DISCOVERED_SENSO4S + MAX_SENSO4S_DEVICES;
 constexpr int MAX_DISCOVERED_BLE_DEVICES = 32;
 constexpr int MAX_PROTECT_CAMERAS = 8;
-constexpr int PROTECT_CAMERAS_PER_PAGE = 4;
+constexpr int MAX_VISIBLE_PROTECT_CAMERAS = 4;
 constexpr size_t MAX_RUUVI_NAME_LENGTH = 7;
 unsigned long lastRuuviScan = 0;
 unsigned long lastTimeSync = 0;
@@ -81,6 +81,7 @@ DiscoveredBleDevice discoveredBleDevices[MAX_DISCOVERED_BLE_DEVICES];
 int discoveredBleDeviceCount = 0;
 String protectCameraNames[MAX_PROTECT_CAMERAS];
 String protectCameraStatuses[MAX_PROTECT_CAMERAS];
+uint8_t protectStatusRetryCounts[MAX_PROTECT_CAMERAS] = {};
 int protectStatusIndex = 0;
 int protectStatusCameraCount = -1;
 unsigned long nextProtectStatusUpdate = 0;
@@ -221,8 +222,8 @@ static bool isDefaultAirName(const String& name) {
 
 static String ruuviDisplayName(int index) {
   String name = monitoredRuuviNames[index];
-  if (monitoredRuuviFormats[index] == 6 && isDefaultAirName(name)) {
-    return "Ruuvi Air";
+  if (monitoredRuuviFormats[index] == 6) {
+    return isDefaultAirName(name) ? "" : name;
   }
   return name.isEmpty() ? "Tag " + String(index + 1) : name;
 }
@@ -252,10 +253,7 @@ static bool hasControlledCameras() {
 }
 
 static int protectPageCount() {
-  int cameraCount = protectPrivacy.controlledCameraCount();
-  if (cameraCount > MAX_PROTECT_CAMERAS) cameraCount = MAX_PROTECT_CAMERAS;
-  return (cameraCount + PROTECT_CAMERAS_PER_PAGE - 1) /
-    PROTECT_CAMERAS_PER_PAGE;
+  return hasControlledCameras() ? 1 : 0;
 }
 
 static int protectPageIndex() {
@@ -596,9 +594,12 @@ static void drawInsidePanel(int airIndex) {
   const RuuviReading& reading = ruuviReadings[airIndex];
   uint8_t airDisplayMask = monitoredAirDisplayMasks[airIndex];
   bool showScore = (airDisplayMask & AIR_DISPLAY_SCORE) != 0;
+  String name = ruuviDisplayName(airIndex);
   drawDisplayText("Air quality", 120, 15, PanelMono24, TFT_WHITE, MC_DATUM);
-  drawDisplayText(ruuviDisplayName(airIndex), 120, 37, PanelMono16,
-                  display.color565(90, 205, 190), MC_DATUM);
+  if (!name.isEmpty()) {
+    drawDisplayText(name, 120, 37, PanelMono16,
+                    display.color565(90, 205, 190), MC_DATUM);
+  }
   if (showScore) drawAirQualityScore(indoorAirQualityScore(reading));
 
   float absHumidity = absoluteHumidity(reading);
@@ -696,23 +697,16 @@ static void drawProtectPage() {
 
   int cameraCount = protectPrivacy.controlledCameraCount();
   if (cameraCount > MAX_PROTECT_CAMERAS) cameraCount = MAX_PROTECT_CAMERAS;
-  int pageCount = protectPageCount();
-  int cameraPage = displayPageIndex - protectPageIndex();
-  if (cameraPage < 0 || cameraPage >= pageCount) cameraPage = 0;
-  int firstCamera = cameraPage * PROTECT_CAMERAS_PER_PAGE;
   if (cameraCount == 0) {
     drawDisplayText("No cameras selected", 120, 105,
                     PanelMono16, TFT_LIGHTGREY, MC_DATUM);
-  } else if (pageCount > 1) {
-    drawDisplayText("Tap list for more", 120, 63,
-                    PanelMono16, TFT_CYAN, MC_DATUM);
   }
-  int visibleCount = cameraCount - firstCamera;
-  if (visibleCount > PROTECT_CAMERAS_PER_PAGE) {
-    visibleCount = PROTECT_CAMERAS_PER_PAGE;
+  int visibleCount = cameraCount;
+  if (visibleCount > MAX_VISIBLE_PROTECT_CAMERAS) {
+    visibleCount = MAX_VISIBLE_PROTECT_CAMERAS;
   }
   for (int row = 0; row < visibleCount; row++) {
-    int i = firstCamera + row;
+    int i = row;
     String name = protectCameraNames[i].isEmpty()
       ? protectPrivacy.controlledCameraId(i)
       : protectCameraNames[i];
@@ -727,6 +721,9 @@ static void drawProtectPage() {
     } else if (protectCameraStatuses[i].startsWith("Privacy off")) {
       state = "PRIVACY OFF";
       stateColor = display.color565(64, 144, 255);
+    } else if (protectCameraStatuses[i].startsWith("Status retrying")) {
+      state = "RETRYING";
+      stateColor = TFT_YELLOW;
     } else if (protectCameraStatuses[i].startsWith("Mixed state")) {
       state = "MIXED STATE";
       stateColor = TFT_ORANGE;
@@ -1090,19 +1087,15 @@ static void handleTouchPoint(const TS_Point& point) {
         }
       }
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
-    } else if (protectPageCount() > 1 && y < 232) {
-      int nextPage = displayPageIndex + 1;
-      if (nextPage >= clockPageIndex()) nextPage = protectPageIndex();
-      displayPageIndex = nextPage;
-      lastDisplayPageChange = millis();
-      drawProtectPage();
-      return;
     } else {
       advanceDisplayPage();
       return;
     }
 
     pressedProtectButton = -1;
+    for (int i = 0; i < MAX_PROTECT_CAMERAS; i++) {
+      protectStatusRetryCounts[i] = 0;
+    }
     protectStatusIndex = 0;
     nextProtectStatusUpdate = millis() + 5000;
     lastDisplayPageChange = millis();
@@ -1123,6 +1116,7 @@ static void refreshProtectCameraStatuses() {
     for (int i = 0; i < MAX_PROTECT_CAMERAS; i++) {
       protectCameraNames[i] = "";
       protectCameraStatuses[i] = "";
+      protectStatusRetryCounts[i] = 0;
     }
     if (displayPageIndex >= displayPageCount()) displayPageIndex = 0;
     drawRuuviRows();
@@ -1141,8 +1135,17 @@ static void refreshProtectCameraStatuses() {
 
   String name;
   String status;
-  protectPrivacy.getCameraStatus(protectStatusIndex, name, status);
+  bool statusAvailable =
+    protectPrivacy.getCameraStatus(protectStatusIndex, name, status);
   protectCameraNames[protectStatusIndex] = name;
+  if (!statusAvailable && protectStatusRetryCounts[protectStatusIndex] == 0) {
+    protectStatusRetryCounts[protectStatusIndex] = 1;
+    protectCameraStatuses[protectStatusIndex] = "Status retrying";
+    nextProtectStatusUpdate = millis() + 5000;
+    drawProtectPage();
+    return;
+  }
+  protectStatusRetryCounts[protectStatusIndex] = 0;
   protectCameraStatuses[protectStatusIndex] = status;
   protectStatusIndex++;
   unsigned long refreshedAt = millis();
@@ -1384,7 +1387,7 @@ void handleRoot() {
       (selected ? " checked" : "") + "> Monitor</label><br>"
       "<label>Name <input name='name" + index + "' maxlength='" +
       String(MAX_RUUVI_NAME_LENGTH) + "' value='" +
-      escapeHtml(name) + "'" + (format == 6 ? " placeholder='Ruuvi Air'" : "") +
+      escapeHtml(name) + "'" +
       "></label><span>Measurements to display:</span>"
       "<div class='measurement-options'>";
     auto addField = [&](uint8_t bit, const char* field, const char* label) {

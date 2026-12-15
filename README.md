@@ -114,7 +114,7 @@ Ruuvi and Senso4s selections are saved across restarts. Senso4s discovery uses c
 
 - Up to three regular RuuviTags appear together on their own page.
 - After a valid reading is received, Ruuvi Air has a separate full-screen page showing its selected measurements and, optionally, the air-quality score with an arc that gradients from red at 0 to green at 100; it is not shown when no Ruuvi Air is detected.
-- The Ruuvi Air page uses the configured sensor name, or **Ruuvi Air** if no name is given. Regular tags, including one named **Outside**, remain on their own page.
+- The Ruuvi Air page shows the configured sensor name, if provided; it does not add a default name. Regular tags, including one named **Outside**, remain on their own page.
 - Ruuvi Air measurement order matches regular tags: temperature, humidity, pressure, PM2.5, CO2, followed by VOC, NOx, and absolute humidity. Choose measurements and the score in the web settings.
 - A dedicated clock page shows time, date, weekday, and Wi-Fi status.
 - Senso4s scales appear after the Ruuvi pages and show name, gas level, battery percentage, and signal information.
@@ -138,9 +138,10 @@ The web configuration page includes a **UniFi Protect privacy** section.
 1. Enter the UniFi OS console host and Protect account credentials.
 2. Save the settings.
 3. Select **Discover cameras**.
-4. Select up to eight cameras.
+4. Select up to four cameras.
 
 Selected camera IDs and names are saved in NVS and displayed on the LCD Protect page.
+If upgrading from a version with more than four selected cameras, reduce the selection to four and save it. Until then, all previously selected cameras remain controlled, but only the first four appear on the LCD.
 
 ### Presence Sources
 
@@ -164,10 +165,12 @@ If privacy was already active before the firmware saved the camera's original se
 
 The LCD Protect page provides:
 
-- Camera names and larger privacy statuses on separate lines; **PRIVACY ON** is green and **PRIVACY OFF** is blue. Up to four cameras are shown per page; extra cameras appear on additional rotating pages, and tapping the list advances to the next camera page.
+- Camera names and larger privacy statuses on separate lines; **PRIVACY ON** is green and **PRIVACY OFF** is blue. Up to four cameras are shown together on one Protect page.
 - **PRIV ON** - manually enable privacy
 - **PRIV OFF** - manually disable privacy
 - **AUTO** - restore presence-based control
+
+When a status check fails, the LCD shows **RETRYING** and attempts another check after five seconds while the Protect page is active. If that check also fails, it shows **UNAVAILABLE**. Request failures and incomplete privacy data are logged over serial.
 
 Manual mode persists across restarts and suspends presence-based changes until **AUTO** is selected.
 

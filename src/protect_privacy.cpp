@@ -11,6 +11,7 @@
 #include <cstring>
 
 namespace {
+constexpr int MAX_SELECTABLE_CAMERAS = 4;
 constexpr unsigned long BLE_SCAN_INTERVAL_MS = 10000;
 constexpr unsigned long CLASSIC_SCAN_INTERVAL_MS = 20000;
 constexpr unsigned long IP_PING_INTERVAL_MS = 2500;
@@ -624,6 +625,9 @@ bool ProtectPrivacy::getCameraStatus(int index, String& name, String& status) {
   JsonArray zones = camera["privacyZones"].as<JsonArray>();
   int micVolume = camera["micVolume"] | -1;
   if (!hasZoneData || micVolume < 0) {
+    Serial.printf("Protect: camera %s status incomplete (privacyZones=%s, micVolume=%d)\n",
+                  cameraIds_[index].c_str(),
+                  hasZoneData ? "present" : "missing", micVolume);
     status = "Status incomplete: privacy data is missing";
     return false;
   }
@@ -795,7 +799,7 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "' placeholder='192.168.1.50, 192.168.1.51'></label>"
     "<p>Leave empty for no IP pings. Up to twelve addresses are supported.</p>"
     "</fieldset>"
-    "<fieldset><legend>Protect cameras (select up to eight)</legend>"
+    "<fieldset><legend>Protect cameras (select up to four)</legend>"
     "<input type='hidden' name='camera_names' id='camera-names' value='{}'>"
     "<button type='button' onclick='discoverProtectCameras(this)'>"
     "Discover cameras</button>"
@@ -816,21 +820,27 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "label.className='presence-item';const input=document.createElement('input');"
     "input.type='checkbox';input.name='camera_id';input.value=id;input.checked=checked;"
     "input.dataset.cameraName=name;"
-    "input.addEventListener('change',()=>{"
-    "if(input.checked&&box.querySelectorAll(\"input[name='camera_id']:checked\").length>8){"
-    "input.checked=false;status.textContent='Select no more than eight cameras.';return}"
-    "status.textContent='Select up to eight cameras to control.'});"
     "label.appendChild(input);label.appendChild(document.createTextNode(' '+name+' (ID: '+id+')'));"
     "box.appendChild(label)};"
     "for(const c of d.cameras){found.add(c.id);"
     "appendCamera(c.id,c.name||'Unnamed camera',selected.has(c.id))}"
     "selected.forEach(id=>{if(!found.has(id))appendCamera(id,selectedNames.get(id)||'Saved camera',true)});"
-    "status.textContent=d.cameras.length+' cameras found. Select up to eight.';"
+    "status.textContent=d.cameras.length+' cameras found. Select up to four.';"
     "}catch(e){status.textContent=e.message}finally{button.disabled=false}}"
-    "document.getElementById('protect-form').addEventListener('submit',()=>{"
+    "document.getElementById('protect-form').addEventListener('submit',e=>{"
     "const names={};const box=document.getElementById('protect-cameras');"
-    "box.querySelectorAll(\"input[name='camera_id']:checked\").forEach(x=>names[x.value]=x.dataset.cameraName||'');"
+    "const selected=box.querySelectorAll(\"input[name='camera_id']:checked\");"
+    "if(selected.length>4){e.preventDefault();"
+    "document.getElementById('protect-camera-status').textContent='Select no more than four cameras.';return}"
+    "selected.forEach(x=>names[x.value]=x.dataset.cameraName||'');"
     "document.getElementById('camera-names').value=JSON.stringify(names)});"
+    "document.getElementById('protect-cameras').addEventListener('change',e=>{"
+    "const box=document.getElementById('protect-cameras');"
+    "const status=document.getElementById('protect-camera-status');"
+    "const count=box.querySelectorAll(\"input[name='camera_id']:checked\").length;"
+    "if(count>4){if(e.target.checked)e.target.checked=false;"
+    "status.textContent='Select no more than four cameras.';return}"
+    "status.textContent='Select up to four cameras to control.'});"
     "</script></fieldset>"
     "<button type='submit'>Save Protect settings</button></form>"
     "<p>Credentials are sent over plain HTTP on the local network and stored "
@@ -1146,9 +1156,9 @@ void ProtectPrivacy::handleSave() {
   if (!server_->hasArg("camera_ids")) {
     submittedCameraIds = collectArguments("camera_id");
   }
-  if (!parseList(submittedCameraIds, newCameras, MAX_CAMERAS,
+  if (!parseList(submittedCameraIds, newCameras, MAX_SELECTABLE_CAMERAS,
                  newCameraCount, false, true)) {
-    server_->send(400, "text/plain", "Invalid camera list (maximum eight)");
+    server_->send(400, "text/plain", "Invalid camera list (maximum four)");
     return;
   }
   String newCameraNames[MAX_CAMERAS];
