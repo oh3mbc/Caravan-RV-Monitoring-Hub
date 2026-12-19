@@ -103,11 +103,16 @@ Open `http://<device-ip>/` and use the **Nearby sensors** section.
 1. Select **Scan nearby**.
 2. Expand the nearby-device list and select up to four Ruuvi devices.
 3. Assign each Ruuvi device a name of up to seven characters and select the measurements to show.
-4. Select up to two Senso4s scales and assign them names of up to seven characters.
+4. Select up to two Senso4s scales, assign them names of up to seven characters, and configure each cylinder's tare weight, full gross weight, low-gas threshold, and displayed weight unit.
 
-Ruuvi and Senso4s selections are saved across restarts. Senso4s discovery uses community-documented advertisement fields and should be validated with the target scales:
+Ruuvi and Senso4s selections and cylinder weights are saved across restarts. Enter the cylinder tare and full gross weight; the firmware derives the net gas capacity and can apply that configuration to the scale. Live gas percentage comes from BLE advertisements. For battery conservation, the firmware reads the scale's GATT history stream once after startup and then every four hours (or on manual refresh/configuration/calibration), retaining only its newest measured gas mass rather than the history. It does not open a connection merely because the percentage changes. Until an exact mass reading is available, the display estimates remaining gas from percentage and configured capacity. Calibration is available only in the authenticated web configuration and requires removing the cylinder from the scale first. The LCD is display-only.
 
-- [Senso4s Home Assistant integration](https://github.com/ksanislo/senso4s_ble)
+Both Senso4s Basic and Plus are supported for core gas monitoring, cylinder configuration, and calibration. Plus additionally reports temperature, incline, and motion anomalies and supports Caravanning mode. Basic is intended for stationary installations and does not provide those Plus-only features.
+
+Senso4s discovery uses community-documented advertisement fields and should be validated with the target scales:
+
+- [Senso4s BLE protocol reference and integration by Ken Sanislo (Apache-2.0)](https://github.com/ksanislo/senso4s_ble)
+- [GOK Basic vs. Plus comparison](https://www.gok-blog.de/en/blue-or-green-differences-between-senso4s-basic-and-senso4s-plus-explained-simply/)
 - [ESPHome BLE reader](https://github.com/JonasO75/Senso4s-ble-reader)
 
 ### Display
@@ -117,7 +122,7 @@ Ruuvi and Senso4s selections are saved across restarts. Senso4s discovery uses c
 - The Ruuvi Air page shows the configured sensor name, if provided; it does not add a default name. Regular tags, including one named **Outside**, remain on their own page.
 - Ruuvi Air measurement order matches regular tags: temperature, humidity, pressure, PM2.5, CO2, followed by VOC, NOx, and absolute humidity. Choose measurements and the score in the web settings.
 - A dedicated clock page shows time, date, weekday, and Wi-Fi status.
-- Senso4s scales appear after the Ruuvi pages and show name, gas level, battery percentage, and signal information.
+- Senso4s scales appear after the Ruuvi pages and show name, gas percentage, calculated remaining mass, battery percentage, and status information.
 
 Temperature readings are green; other sensor readings are yellow. The portrait dashboard uses a dark, centered layout.
 

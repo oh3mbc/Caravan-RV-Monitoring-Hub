@@ -10,7 +10,11 @@
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+#include <BLEClient.h>
+#include <BLERemoteCharacteristic.h>
+#include <freertos/FreeRTOS.h>
 #include <math.h>
+#include <string>
 
 #include "config.h"
 #include "display_fonts.h"
@@ -33,14 +37,19 @@ unsigned long bootButtonHeldSince = 0;
 constexpr int MAX_MONITORED_RUUVI = 4;
 constexpr unsigned long BOOT_ADDRESS_DISPLAY_MS = 5000;
 constexpr uint32_t RUUVI_DISCOVERY_SCAN_SECONDS = 5;
+constexpr unsigned long SENSO4S_MASS_REFRESH_INTERVAL_MS = 14400000UL;
 constexpr int MAX_SENSO4S_DEVICES = 2;
 constexpr int MAX_DISCOVERED_SENSO4S = 20;
+constexpr uint8_t SENSO4S_BASIC_MODEL_NIBBLE = 8;
 constexpr int MAX_SENSO4S_CANDIDATES =
   MAX_DISCOVERED_SENSO4S + MAX_SENSO4S_DEVICES;
 constexpr int MAX_DISCOVERED_BLE_DEVICES = 32;
 constexpr int MAX_PROTECT_CAMERAS = 8;
 constexpr int MAX_VISIBLE_PROTECT_CAMERAS = 4;
 constexpr size_t MAX_RUUVI_NAME_LENGTH = 7;
+constexpr uint8_t SENSO4S_ANOMALY_TEMPERATURE = 1 << 0;
+constexpr uint8_t SENSO4S_ANOMALY_INCLINE = 1 << 1;
+constexpr uint8_t SENSO4S_ANOMALY_MOTION = 1 << 2;
 unsigned long lastRuuviScan = 0;
 unsigned long lastTimeSync = 0;
 unsigned long lastClockCheck = 0;
@@ -133,14 +142,44 @@ RuuviReading ruuviReadings[MAX_MONITORED_RUUVI];
 
 struct Senso4sReading {
   String identifier;
-  uint8_t gasLevelPercent = 0;
+  String deviceAddress;
+  esp_ble_addr_type_t addressType = BLE_ADDR_TYPE_PUBLIC;
+  int gasLevelPercent = -1;
+  float measuredGasKg = -1.0f;
   uint8_t batteryPercent = 0;
+  uint8_t usageMode = 5;
+  uint8_t errorCode = 0;
+  uint8_t anomalyMask = 0;
   int rssi = 0;
+  uint32_t lastSeenMillis = 0;
+  bool isPlusModel = false;
+  bool needsCalibration = false;
+  bool hasError = false;
   bool batteryAvailable = false;
+  bool measuredGasAvailable = false;
   bool valid = false;
 };
+struct Senso4sSettings {
+  float cylinderTareKg = 0.0f;
+  float fullCylinderWeightKg = 0.0f;
+  uint8_t lowLevelThreshold = 10;
+  uint8_t weightUnit = 0;
+};
 Senso4sReading monitoredSenso4sReadings[MAX_SENSO4S_DEVICES];
+Senso4sSettings monitoredSenso4sSettings[MAX_SENSO4S_DEVICES];
 Senso4sReading discoveredSenso4s[MAX_DISCOVERED_SENSO4S];
+unsigned long senso4sLastMassPoll[MAX_SENSO4S_DEVICES] = {};
+bool senso4sMassRefreshPending[MAX_SENSO4S_DEVICES] = {};
+
+static uint8_t senso4sMassPartialRecord[4];
+static uint8_t senso4sMassPartialLength = 0;
+static uint16_t senso4sLatestMassDecagrams = 0;
+static unsigned long senso4sLastMassNotification = 0;
+static bool senso4sHasMassNotification = false;
+static portMUX_TYPE senso4sMassNotificationMux = portMUX_INITIALIZER_UNLOCKED;
+
+static float senso4sRemainingGasKg(int index);
+static const char* senso4sUsageModeName(uint8_t mode);
 
 static int findMonitoredSenso4s(const String& identifier) {
   for (int i = 0; i < monitoredSenso4sCount; i++) {
@@ -156,6 +195,14 @@ static int findDiscoveredSenso4s(const String& identifier) {
   return -1;
 }
 
+static uint8_t decodeSenso4sAnomalies(uint8_t flags) {
+  uint8_t result = 0;
+  if (flags & 0x01) result |= SENSO4S_ANOMALY_TEMPERATURE;
+  if (flags & 0x02) result |= SENSO4S_ANOMALY_INCLINE;
+  if (flags & 0x04) result |= SENSO4S_ANOMALY_MOTION;
+  return result;
+}
+
 static bool isValidSenso4sIdentifier(const String& identifier) {
   if (identifier.length() != 17) return false;
   for (int i = 0; i < 17; i++) {
@@ -168,6 +215,36 @@ static bool isValidSenso4sIdentifier(const String& identifier) {
     }
   }
   return true;
+}
+
+static bool isKnownSenso4sAddress(const uint8_t* addressBytes,
+                                  const String& address) {
+  if (address.length() != 17) return false;
+  uint8_t parsedAddress[6] = {};
+  int byteIndex = 0;
+  for (int i = 0; i < address.length(); i++) {
+    if (address[i] == ':') continue;
+    char high = address[i++];
+    char low = address[i];
+    auto hexValue = [](char value) -> int {
+      if (value >= '0' && value <= '9') return value - '0';
+      if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+      if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+      return -1;
+    };
+    int highValue = hexValue(high);
+    int lowValue = hexValue(low);
+    if (highValue < 0 || lowValue < 0 || byteIndex >= 6) return false;
+    parsedAddress[byteIndex++] = (highValue << 4) | lowValue;
+  }
+  if (byteIndex != 6) return false;
+  bool forward = true;
+  bool reversed = true;
+  for (int i = 0; i < 6; i++) {
+    forward &= addressBytes[i] == parsedAddress[i];
+    reversed &= addressBytes[i] == parsedAddress[5 - i];
+  }
+  return forward || reversed;
 }
 
 static int heardMonitoredSenso4sCount() {
@@ -674,15 +751,77 @@ static void drawSenso4sPage() {
     const Senso4sReading& reading = monitoredSenso4sReadings[i];
     if (!reading.valid) continue;
 
-    int centerY = displayedCount == 1 ? 160 : 80 + row * 160;
-    drawDisplayText(monitoredSenso4sNames[i],
-                    120, centerY - 38, PanelMono20, TFT_WHITE, MC_DATUM);
-    drawDisplayText(String(reading.gasLevelPercent) + "%",
-                    120, centerY + 2, PanelMono36, TFT_GREEN, MC_DATUM);
-    if (reading.batteryAvailable) {
-      drawDisplayText("Battery " + String(reading.batteryPercent) + "%",
-                      120, centerY + 44, PanelMono16,
-                      display.color565(64, 144, 255), MC_DATUM);
+    String level = reading.gasLevelPercent >= 0
+      ? String(reading.gasLevelPercent) + "%"
+      : "--";
+    String status;
+    uint16_t statusColor = TFT_YELLOW;
+    if (reading.needsCalibration) {
+      status = "CALIBRATION REQUIRED";
+      statusColor = TFT_RED;
+    } else if (reading.hasError) {
+      status = "DEVICE ERROR 0x" + String(reading.errorCode, HEX);
+      statusColor = TFT_RED;
+    } else if (reading.gasLevelPercent >= 0 &&
+               reading.gasLevelPercent <=
+                 monitoredSenso4sSettings[i].lowLevelThreshold) {
+      status = "LOW GAS";
+      statusColor = TFT_RED;
+    } else if (reading.anomalyMask != 0) {
+      status = "PLUS ANOMALY";
+      statusColor = TFT_ORANGE;
+    }
+
+    float remainingKg = senso4sRemainingGasKg(i);
+    float displayWeight = remainingKg;
+    const char* weightUnit =
+      monitoredSenso4sSettings[i].weightUnit == 1 ? "lb" : "kg";
+    if (displayWeight >= 0 && monitoredSenso4sSettings[i].weightUnit == 1) {
+      displayWeight *= 2.20462f;
+    }
+    String remainingText = remainingKg >= 0
+      ? String(displayWeight, 2) + " " + weightUnit
+      : "--";
+    if (remainingKg >= 0 && !reading.measuredGasAvailable) {
+      remainingText = "~" + remainingText;
+    }
+
+    if (displayedCount == 1) {
+      drawDisplayText(monitoredSenso4sNames[i], 120, 25,
+                      PanelMono20, TFT_WHITE, MC_DATUM);
+      drawDisplayText(level, 120, 69, PanelMono36,
+                      reading.gasLevelPercent >= 0 ? TFT_GREEN : TFT_LIGHTGREY,
+                      MC_DATUM);
+      drawDisplayText("Remaining " + remainingText,
+                      120, 112, PanelMono16, TFT_WHITE, MC_DATUM);
+      if (reading.batteryAvailable) {
+        drawDisplayText("Battery " + String(reading.batteryPercent) + "%",
+                        120, 141, PanelMono16,
+                        display.color565(64, 144, 255), MC_DATUM);
+      }
+      drawDisplayText(status.isEmpty() ? String(senso4sUsageModeName(
+                        reading.usageMode)) : status,
+                      120, 170, PanelMono16, statusColor, MC_DATUM);
+      drawDisplayText(reading.isPlusModel ? "Senso4s Plus" : "Senso4s Basic",
+                      120, 208, PanelMono16, TFT_LIGHTGREY, MC_DATUM);
+    } else {
+      int topY = row == 0 ? 8 : 163;
+      drawDisplayText(monitoredSenso4sNames[i], 120, topY + 10,
+                      PanelMono16, TFT_WHITE, MC_DATUM);
+      drawDisplayText(level, 120, topY + 40, PanelMono24,
+                      reading.gasLevelPercent >= 0 ? TFT_GREEN : TFT_LIGHTGREY,
+                      MC_DATUM);
+      drawDisplayText("Remaining " + remainingText,
+                      120, topY + 70, PanelMono16, TFT_WHITE, MC_DATUM);
+      if (reading.batteryAvailable) {
+        drawDisplayText("Battery " + String(reading.batteryPercent) + "%",
+                        120, topY + 96, PanelMono16,
+                        display.color565(64, 144, 255), MC_DATUM);
+      }
+      drawDisplayText(status.isEmpty() ? String(senso4sUsageModeName(
+                        reading.usageMode)) : status,
+                      120, topY + 122, PanelMono16, statusColor, MC_DATUM);
+      if (row == 0) display.drawFastHLine(8, 156, 224, TFT_DARKGREY);
     }
     row++;
   }
@@ -1187,7 +1326,7 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
   if (readingIndex < 0) return;
   RuuviReading& reading = ruuviReadings[readingIndex];
 
-  String data = device.getManufacturerData();
+  String data = device.getManufacturerData().c_str();
   if (data.length() < 4 || (uint8_t)data[0] != 0x99 || (uint8_t)data[1] != 0x04) return;
   uint8_t format = (uint8_t)data[2];
   if (format != 3 && format != 5 && format != 6) return;
@@ -1253,29 +1392,65 @@ static void decodeRuuvi(BLEAdvertisedDevice& device) {
 static void decodeSenso4s(BLEAdvertisedDevice& device, bool discoveryOnly) {
   if (!device.haveManufacturerData()) return;
 
-  String data = device.getManufacturerData();
-  if (data.length() < 14 || (uint8_t)data[0] != 0xcc ||
-      (uint8_t)data[1] != 0x09) return;
+  std::string data = device.getManufacturerData();
+  size_t offset = 0;
+  if (data.size() >= 2 &&
+      ((uint8_t)data[0] == 0xcc && (uint8_t)data[1] == 0x09)) {
+    offset = 2;
+  } else if (data.size() >= 2 &&
+             (uint8_t)data[0] == 0x59 && (uint8_t)data[1] == 0x00) {
+    offset = 2;
+  }
+  if (data.size() < offset + 12) return;
 
-  uint8_t model = (uint8_t)data[2] >> 4;
-  uint8_t gasLevel = (uint8_t)data[3];
-  uint8_t battery = (uint8_t)data[6];
-  if (model > 8 || gasLevel > 100) return;
+  const uint8_t* payload =
+    reinterpret_cast<const uint8_t*>(data.data() + offset);
+  uint8_t model = payload[0] >> 4;
+  if (model > SENSO4S_BASIC_MODEL_NIBBLE || payload[4] > 100) return;
+
+  String deviceAddress = device.getAddress().toString().c_str();
+  deviceAddress.toLowerCase();
+  String deviceName = device.haveName()
+    ? String(device.getName().c_str())
+    : "";
+  if (offset == 0 &&
+      !deviceName.equalsIgnoreCase("SENSO4S") &&
+      !isKnownSenso4sAddress(payload + 6, deviceAddress)) return;
 
   String identifier;
-  for (int i = 8; i < 14; i++) {
-    if (i > 8) identifier += ":";
+  for (int i = 6; i < 12; i++) {
+    if (i > 6) identifier += ":";
     char byteText[3];
-    snprintf(byteText, sizeof(byteText), "%02X", (uint8_t)data[i]);
+    snprintf(byteText, sizeof(byteText), "%02X", payload[i]);
     identifier += byteText;
   }
 
   Senso4sReading reading;
   reading.identifier = identifier;
-  reading.gasLevelPercent = gasLevel;
-  reading.batteryPercent = battery;
-  reading.batteryAvailable = battery <= 100;
+  reading.deviceAddress = deviceAddress;
+  reading.addressType = device.getAddressType();
+  reading.gasLevelPercent = payload[1] <= 100 ? payload[1] : -1;
+  reading.batteryPercent = payload[4];
+  reading.batteryAvailable = true;
+  reading.isPlusModel = model != SENSO4S_BASIC_MODEL_NIBBLE;
+  reading.usageMode = payload[0] & 0x0f;
+  if (reading.usageMode < 1 || reading.usageMode > 5 ||
+      (!reading.isPlusModel && reading.usageMode == 3)) {
+    reading.usageMode = 5;
+  }
+  if (reading.isPlusModel) {
+    reading.anomalyMask = decodeSenso4sAnomalies(model);
+  }
+  if (payload[1] == 0xff) {
+    reading.needsCalibration = true;
+  } else if (payload[1] == 0xfc || payload[1] == 0xfe) {
+    reading.hasError = true;
+    reading.errorCode = payload[1];
+  } else if (payload[1] >= 241 && payload[1] <= 247) {
+    reading.anomalyMask |= decodeSenso4sAnomalies(payload[1] - 240);
+  }
   reading.rssi = device.getRSSI();
+  reading.lastSeenMillis = millis();
   reading.valid = true;
 
   if (discoveryOnly) {
@@ -1287,7 +1462,17 @@ static void decodeSenso4s(BLEAdvertisedDevice& device, bool discoveryOnly) {
   }
 
   int monitoredIndex = findMonitoredSenso4s(identifier);
-  if (monitoredIndex >= 0) monitoredSenso4sReadings[monitoredIndex] = reading;
+  if (monitoredIndex >= 0) {
+    const Senso4sReading& previous =
+      monitoredSenso4sReadings[monitoredIndex];
+    bool levelChanged = !previous.valid ||
+      previous.gasLevelPercent != reading.gasLevelPercent;
+    if (!levelChanged && previous.measuredGasAvailable) {
+      reading.measuredGasKg = previous.measuredGasKg;
+      reading.measuredGasAvailable = true;
+    }
+    monitoredSenso4sReadings[monitoredIndex] = reading;
+  }
 }
 
 static void processRuuviScanResults(BLEScanResults& results,
@@ -1313,7 +1498,7 @@ static void processRuuviScanResults(BLEScanResults& results,
     }
     decodeSenso4s(device, discoveryOnly);
     if (discoveryOnly && device.haveManufacturerData() && discoveredRuuviCount < 10) {
-      String data = device.getManufacturerData();
+      String data = device.getManufacturerData().c_str();
       if (data.length() >= 3 && (uint8_t)data[0] == 0x99 && (uint8_t)data[1] == 0x04) {
         uint8_t format = (uint8_t)data[2];
         if (format != 3 && format != 5 && format != 6) continue;
@@ -1339,6 +1524,301 @@ static void processRuuviScanResults(BLEScanResults& results,
   if (!discoveryOnly) lastRuuviScan = millis();
 }
 
+static constexpr char SENSO4S_SERVICE_UUID[] =
+  "00007081-a20b-4d4d-a4de-7f071dbbc1d8";
+static constexpr char SENSO4S_CONFIG_UUID[] =
+  "00007083-a20b-4d4d-a4de-7f071dbbc1d8";
+static constexpr char SENSO4S_HISTORY_UUID[] =
+  "00007085-a20b-4d4d-a4de-7f071dbbc1d8";
+static constexpr char SENSO4S_CALIBRATION_UUID[] =
+  "00007086-a20b-4d4d-a4de-7f071dbbc1d8";
+
+static void storeSenso4sConfig(int index) {
+  if (!preferences.begin("iot", false)) {
+    Serial.println("Senso4s: could not open settings for saving");
+    return;
+  }
+  String suffix = String(index);
+  bool saved =
+    preferences.putFloat(("st" + suffix).c_str(),
+                         monitoredSenso4sSettings[index].cylinderTareKg) > 0 &&
+    preferences.putFloat(("sf" + suffix).c_str(),
+                         monitoredSenso4sSettings[index].fullCylinderWeightKg) > 0 &&
+    preferences.putUChar(("sl" + suffix).c_str(),
+                         monitoredSenso4sSettings[index].lowLevelThreshold) > 0 &&
+    preferences.putUChar(("su" + suffix).c_str(),
+                         monitoredSenso4sSettings[index].weightUnit) > 0;
+  preferences.end();
+  if (!saved) Serial.printf("Senso4s: failed to save settings for scale %d\n",
+                            index + 1);
+}
+
+static float senso4sRemainingGasKg(int index) {
+  const Senso4sReading& reading = monitoredSenso4sReadings[index];
+  if (!reading.valid || reading.gasLevelPercent < 0 ||
+      reading.gasLevelPercent > 100) return -1.0f;
+  if (reading.measuredGasAvailable) return reading.measuredGasKg;
+  const Senso4sSettings& settings = monitoredSenso4sSettings[index];
+  float gasCapacityKg =
+    settings.fullCylinderWeightKg - settings.cylinderTareKg;
+  if (!isfinite(gasCapacityKg) || gasCapacityKg <= 0.0f ||
+      gasCapacityKg > 30.0f) return -1.0f;
+  return gasCapacityKg * reading.gasLevelPercent / 100.0f;
+}
+
+static const char* senso4sUsageModeName(uint8_t mode) {
+  switch (mode) {
+    case 1: return "BBQ";
+    case 2: return "Camping";
+    case 3: return "Caravanning";
+    case 4: return "Heating";
+    default: return "Household";
+  }
+}
+
+static bool connectSenso4s(int index, BLEClient*& client, String& error) {
+  const Senso4sReading& reading = monitoredSenso4sReadings[index];
+  if (!BLEDevice::getInitialized()) {
+    error = "Bluetooth is not initialized";
+    return false;
+  }
+  if (reading.deviceAddress.isEmpty() ||
+      millis() - reading.lastSeenMillis > 120000) {
+    error = "Scale has not advertised recently; scan nearby and retry";
+    return false;
+  }
+  BLEAddress address(std::string(reading.deviceAddress.c_str()));
+  client = BLEDevice::createClient();
+  if (client == nullptr) {
+    error = "Could not create a BLE client";
+    return false;
+  }
+  if (!client->connect(address, reading.addressType)) {
+    delete client;
+    client = BLEDevice::createClient();
+    esp_ble_addr_type_t alternateType =
+      reading.addressType == BLE_ADDR_TYPE_PUBLIC
+        ? BLE_ADDR_TYPE_RANDOM
+        : BLE_ADDR_TYPE_PUBLIC;
+    if (client == nullptr || !client->connect(address, alternateType)) {
+      if (client != nullptr) delete client;
+      client = nullptr;
+      error = "Could not connect to the scale";
+      return false;
+    }
+  }
+  return true;
+}
+
+static void disconnectSenso4s(BLEClient*& client) {
+  if (client == nullptr) return;
+  if (client->isConnected()) client->disconnect();
+  delete client;
+  client = nullptr;
+}
+
+static BLERemoteCharacteristic* getSenso4sCharacteristic(
+    BLEClient* client, const char* uuid) {
+  BLERemoteService* service = client->getService(SENSO4S_SERVICE_UUID);
+  return service == nullptr ? nullptr : service->getCharacteristic(uuid);
+}
+
+static void onSenso4sMassNotification(
+    BLERemoteCharacteristic*, uint8_t* data, size_t length, bool) {
+  portENTER_CRITICAL(&senso4sMassNotificationMux);
+  for (size_t i = 0; i < length; i++) {
+    senso4sMassPartialRecord[senso4sMassPartialLength++] = data[i];
+    if (senso4sMassPartialLength == sizeof(senso4sMassPartialRecord)) {
+      senso4sLatestMassDecagrams =
+        senso4sMassPartialRecord[0] |
+        (static_cast<uint16_t>(senso4sMassPartialRecord[1]) << 8);
+      senso4sHasMassNotification = true;
+      senso4sMassPartialLength = 0;
+    }
+  }
+  if (length > 0) senso4sLastMassNotification = millis();
+  portEXIT_CRITICAL(&senso4sMassNotificationMux);
+}
+
+static bool readSenso4sCurrentGasMass(BLEClient* client, float& gasMassKg,
+                                      String& error) {
+  BLERemoteCharacteristic* characteristic =
+    getSenso4sCharacteristic(client, SENSO4S_HISTORY_UUID);
+  if (characteristic == nullptr || !characteristic->canWrite() ||
+      !characteristic->canNotify()) {
+    error = "Scale does not expose gas mass readings";
+    return false;
+  }
+
+  portENTER_CRITICAL(&senso4sMassNotificationMux);
+  senso4sMassPartialLength = 0;
+  senso4sLatestMassDecagrams = 0;
+  senso4sLastMassNotification = 0;
+  senso4sHasMassNotification = false;
+  portEXIT_CRITICAL(&senso4sMassNotificationMux);
+
+  characteristic->registerForNotify(onSenso4sMassNotification);
+  const uint8_t request[] = {0, 0};
+  characteristic->writeValue(const_cast<uint8_t*>(request),
+                             sizeof(request), true);
+
+  unsigned long startedAt = millis();
+  while (millis() - startedAt < 10000) {
+    delay(50);
+    bool receivedMass;
+    unsigned long lastNotification;
+    portENTER_CRITICAL(&senso4sMassNotificationMux);
+    receivedMass = senso4sHasMassNotification;
+    lastNotification = senso4sLastMassNotification;
+    portEXIT_CRITICAL(&senso4sMassNotificationMux);
+    if (receivedMass && millis() - lastNotification >= 1000) break;
+  }
+
+  uint16_t latestMass;
+  bool receivedMass;
+  portENTER_CRITICAL(&senso4sMassNotificationMux);
+  latestMass = senso4sLatestMassDecagrams;
+  receivedMass = senso4sHasMassNotification;
+  portEXIT_CRITICAL(&senso4sMassNotificationMux);
+  if (!receivedMass) {
+    error = "Scale did not return a gas mass reading";
+    return false;
+  }
+  gasMassKg = latestMass / 100.0f;
+  return true;
+}
+
+static bool refreshSenso4sCurrentGasMass(int index, String& error) {
+  BLEClient* client = nullptr;
+  if (!connectSenso4s(index, client, error)) return false;
+  float gasMassKg = -1.0f;
+  bool success = readSenso4sCurrentGasMass(client, gasMassKg, error);
+  disconnectSenso4s(client);
+  if (!success) return false;
+  monitoredSenso4sReadings[index].measuredGasKg = gasMassKg;
+  monitoredSenso4sReadings[index].measuredGasAvailable = true;
+  return true;
+}
+
+static bool writeSenso4sCylinderConfig(int index, String& error) {
+  const Senso4sSettings& settings = monitoredSenso4sSettings[index];
+  const Senso4sReading& reading = monitoredSenso4sReadings[index];
+  float gasCapacityKg =
+    settings.fullCylinderWeightKg - settings.cylinderTareKg;
+  if (settings.cylinderTareKg < 3.0f ||
+      settings.cylinderTareKg > 45.0f ||
+      !isfinite(gasCapacityKg) || gasCapacityKg <= 0.0f ||
+      gasCapacityKg > 30.0f || reading.usageMode < 1 ||
+      reading.usageMode > 5) {
+    error = "Cylinder weights or scale usage mode are outside supported ranges";
+    return false;
+  }
+
+  BLEClient* client = nullptr;
+  if (!connectSenso4s(index, client, error)) return false;
+  BLERemoteCharacteristic* characteristic =
+    getSenso4sCharacteristic(client, SENSO4S_CONFIG_UUID);
+  if (characteristic == nullptr || !characteristic->canWrite() ||
+      !characteristic->canRead()) {
+    error = "Scale does not expose readable, writable cylinder settings";
+    disconnectSenso4s(client);
+    return false;
+  }
+
+  uint16_t tareDecagrams =
+    static_cast<uint16_t>(settings.cylinderTareKg * 100.0f + 0.5f);
+  uint16_t capacityDecagrams =
+    static_cast<uint16_t>(gasCapacityKg * 100.0f + 0.5f);
+  uint8_t data[] = {
+    static_cast<uint8_t>(tareDecagrams),
+    static_cast<uint8_t>(tareDecagrams >> 8),
+    static_cast<uint8_t>(capacityDecagrams),
+    static_cast<uint8_t>(capacityDecagrams >> 8),
+    reading.usageMode
+  };
+  characteristic->writeValue(data, sizeof(data), true);
+  std::string verified = characteristic->readValue();
+  disconnectSenso4s(client);
+  if (verified.size() != sizeof(data) ||
+      memcmp(verified.data(), data, sizeof(data)) != 0) {
+    error = "Scale did not confirm the cylinder settings";
+    return false;
+  }
+
+  monitoredSenso4sReadings[index].measuredGasAvailable = false;
+  senso4sLastMassPoll[index] = 0;
+  senso4sMassRefreshPending[index] = true;
+  return true;
+}
+
+static bool calibrateSenso4s(int index, String& error) {
+  BLEClient* client = nullptr;
+  if (!connectSenso4s(index, client, error)) return false;
+  BLERemoteCharacteristic* characteristic =
+    getSenso4sCharacteristic(client, SENSO4S_CALIBRATION_UUID);
+  if (characteristic == nullptr || !characteristic->canWrite() ||
+      !characteristic->canNotify()) {
+    error = "Scale does not expose calibration controls";
+    disconnectSenso4s(client);
+    return false;
+  }
+  uint8_t result = 0xff;
+  volatile bool received = false;
+  characteristic->registerForNotify(
+    [&result, &received](BLERemoteCharacteristic*, uint8_t* data,
+                         size_t length, bool) {
+      if (length > 0) {
+        result = data[0];
+        received = true;
+      }
+    });
+  characteristic->writeValue(static_cast<uint8_t>(1), true);
+  unsigned long startedAt = millis();
+  while (!received && millis() - startedAt < 10000) delay(25);
+  disconnectSenso4s(client);
+  if (!received) {
+    error = "Scale calibration timed out";
+    return false;
+  }
+  if (result != 0) {
+    uint8_t anomalies = decodeSenso4sAnomalies((result >> 4) & 0x0f);
+    error = anomalies == 0
+      ? "Scale rejected calibration; check the scale status"
+      : "Scale reports temperature, incline, or motion during calibration";
+    return false;
+  }
+  monitoredSenso4sReadings[index].needsCalibration = false;
+  monitoredSenso4sReadings[index].hasError = false;
+  monitoredSenso4sReadings[index].errorCode = 0;
+  monitoredSenso4sReadings[index].measuredGasAvailable = false;
+  senso4sMassRefreshPending[index] = true;
+  return true;
+}
+
+static bool processPendingSenso4sMass() {
+  if (protectPrivacy.bluetoothScanBusy()) return false;
+  for (int i = 0; i < monitoredSenso4sCount; i++) {
+    bool intervalElapsed = senso4sLastMassPoll[i] == 0 ||
+      millis() - senso4sLastMassPoll[i] >=
+        SENSO4S_MASS_REFRESH_INTERVAL_MS;
+    if (!senso4sMassRefreshPending[i] && !intervalElapsed) continue;
+
+    const Senso4sReading& reading = monitoredSenso4sReadings[i];
+    if (!reading.valid || reading.gasLevelPercent < 0) continue;
+    senso4sLastMassPoll[i] = millis();
+    senso4sMassRefreshPending[i] = false;
+
+    String error;
+    if (!refreshSenso4sCurrentGasMass(i, error)) {
+      Serial.printf("Senso4s: mass refresh failed for scale %d: %s\n",
+                    i + 1, error.c_str());
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 static bool refreshBleScan() {
   if (!BLEDevice::getInitialized()) return false;
   bleScan = BLEDevice::getScan();
@@ -1355,8 +1835,8 @@ static void scanRuuvi(bool discoveryOnly) {
   bleScan->setActiveScan(true);
   bleScan->setInterval(100);
   bleScan->setWindow(99);
-  BLEScanResults* results = bleScan->start(3, false);
-  processRuuviScanResults(*results, discoveryOnly);
+  BLEScanResults results = bleScan->start(3, false);
+  processRuuviScanResults(results, discoveryOnly);
 }
 
 void handleRoot() {
@@ -1442,6 +1922,9 @@ void handleRoot() {
     String name = selected
       ? monitoredSenso4sNames[monitoredIndex]
       : "Scale " + String(senso4sCandidateCount);
+    Senso4sSettings settings = selected
+      ? monitoredSenso4sSettings[monitoredIndex]
+      : Senso4sSettings();
     String senso4sCandidateHtml = "<fieldset><legend>Senso4s cylinder " +
       identifier.substring(12) + "</legend>"
       "<input type='hidden' name='senso_mac" + index + "' value='" +
@@ -1450,11 +1933,95 @@ void handleRoot() {
       "' value='1'" + (selected ? " checked" : "") + "> Monitor</label><br>"
       "<label>Name <input name='senso_name" + index + "' maxlength='" +
       String(MAX_RUUVI_NAME_LENGTH) + "' value='" + escapeHtml(name) +
-      "'></label><br>"
-      "<span>Gas: " + String(candidate.gasLevelPercent) +
-      "%, battery: " +
+      "'></label><br>";
+    if (selected) {
+      senso4sCandidateHtml +=
+        "<label>Cylinder tare weight (kg)<input type='number' min='3' "
+        "max='45' step='0.01' name='senso_tare" + index + "' value='" +
+        String(settings.cylinderTareKg, 2) + "'></label>"
+        "<label>Full cylinder weight, including cylinder (kg)<input "
+        "type='number' min='3.01' max='75' step='0.01' name='senso_full" +
+        index + "' value='" + String(settings.fullCylinderWeightKg, 2) +
+        "'></label>"
+        "<label>Low-gas warning threshold (%)<input type='number' min='0' "
+        "max='100' name='senso_low" + index + "' value='" +
+        String(settings.lowLevelThreshold) + "'></label>"
+        "<label>Weight display unit<select name='senso_unit" + index + "'>"
+        "<option value='0'" + (settings.weightUnit == 0 ? " selected" : "") +
+        ">kg</option><option value='1'" +
+        (settings.weightUnit == 1 ? " selected" : "") + ">lb</option>"
+        "</select></label>"
+        "<p>The scale reports remaining gas mass from its measurement "
+        "records; until a mass is read, the display estimates it from the "
+        "advertised percentage. Save these values, then apply them to the "
+        "scale.</p>"
+        "<button type='button' onclick=\"runSensoAction('" + identifier +
+        "','configure'," + index + ")\">Apply weights to scale</button>"
+        "<button type='button' onclick=\"runSensoAction('" + identifier +
+        "','refresh'," + index + ")\">Read latest gas weight</button>"
+        "<button type='button' class='danger' onclick=\"runSensoAction('" +
+        identifier + "','calibrate'," + index + ")\">Calibrate scale</button>"
+        "<p id='senso-status" + index + "'></p>";
+    }
+    String gasStatus = candidate.gasLevelPercent >= 0
+      ? String(candidate.gasLevelPercent) + "%"
+      : candidate.needsCalibration ? "Calibration required"
+      : candidate.hasError ? "Error 0x" + String(candidate.errorCode, HEX)
+      : "Unavailable";
+    senso4sCandidateHtml +=
+      "<span>Gas: " + gasStatus + ", battery: " +
       (candidate.batteryAvailable ? String(candidate.batteryPercent) + "%" : "not available") +
-      ", signal: " + String(candidate.rssi) + " dBm</span></fieldset>";
+      ", signal: " + String(candidate.rssi) + " dBm</span>";
+    if (selected) {
+      float remainingKg = senso4sRemainingGasKg(monitoredIndex);
+      float displayRemaining = remainingKg;
+      const char* unit = settings.weightUnit == 1 ? "lb" : "kg";
+      if (settings.weightUnit == 1 && remainingKg >= 0) {
+        displayRemaining *= 2.20462f;
+      }
+      String remainingText = remainingKg >= 0
+        ? String(displayRemaining, 2) + " " + unit
+        : "--";
+      if (remainingKg >= 0 &&
+          !monitoredSenso4sReadings[monitoredIndex].measuredGasAvailable) {
+        remainingText = "~" + remainingText;
+      }
+      String statusHtml;
+      if (candidate.needsCalibration) {
+        statusHtml += "<p><strong>Calibration required</strong></p>";
+      }
+      if (candidate.hasError) {
+        statusHtml += "<p><strong>Device error 0x" +
+          String(candidate.errorCode, HEX) + "</strong></p>";
+      }
+      if (candidate.anomalyMask != 0) {
+        statusHtml += "<p><strong>Plus anomaly: ";
+        bool separator = false;
+        const uint8_t anomalyBits[] = {
+          SENSO4S_ANOMALY_TEMPERATURE,
+          SENSO4S_ANOMALY_INCLINE,
+          SENSO4S_ANOMALY_MOTION
+        };
+        const char* anomalyNames[] = {"temperature", "incline", "motion"};
+        for (int anomaly = 0; anomaly < 3; anomaly++) {
+          if (!(candidate.anomalyMask & anomalyBits[anomaly])) continue;
+          if (separator) statusHtml += ", ";
+          statusHtml += anomalyNames[anomaly];
+          separator = true;
+        }
+        statusHtml += "</strong></p>";
+      }
+      if (candidate.gasLevelPercent >= 0 &&
+          candidate.gasLevelPercent <= settings.lowLevelThreshold) {
+        statusHtml += "<p><strong>LOW GAS</strong></p>";
+      }
+      senso4sCandidateHtml += statusHtml +
+        "<p>Mode: " + String(senso4sUsageModeName(candidate.usageMode)) +
+        (candidate.isPlusModel ? " (Plus)" : " (Basic)") + "</p>"
+        "<p>Remaining: " + remainingText + "</p></fieldset>";
+    } else {
+      senso4sCandidateHtml += "</fieldset>";
+    }
     if (selected) {
       selectedSenso4sList += senso4sCandidateHtml;
     } else {
@@ -1595,6 +2162,17 @@ void handleRoot() {
     "throw new Error('Settings page response was incomplete.');"
     "window.location.replace('/?refresh='+Date.now())"
     "}catch(e){status.textContent=e.message;button.disabled=false}}"
+    "async function runSensoAction(id,action,index){"
+    "const status=document.getElementById('senso-status'+index);"
+    "let confirmation='';"
+    "if(action==='calibrate'){if(!confirm('Remove the cylinder from the scale before calibration. Continue only when it is removed.'))return;confirmation='removed'}"
+    "status.textContent='Connecting to scale...';"
+    "try{const response=await fetch('/senso4s/action',{method:'POST',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+    "body:new URLSearchParams({id:id,action:action,confirm:confirmation})});"
+    "const message=await response.text();if(!response.ok)throw new Error(message);"
+    "status.textContent=message;setTimeout(()=>window.location.reload(),1200)"
+    "}catch(e){status.textContent=e.message}}"
     "</script>"
     "<form action='/ruuvi' method='post'>"
     "<h3>Ruuvi sensors</h3>"
@@ -1753,6 +2331,7 @@ void handleRuuvi() {
   uint8_t newFormats[MAX_MONITORED_RUUVI] = {};
   String newSenso4sIdentifiers[MAX_SENSO4S_DEVICES];
   String newSenso4sNames[MAX_SENSO4S_DEVICES];
+  Senso4sSettings newSenso4sSettings[MAX_SENSO4S_DEVICES];
   int newSenso4sCount = 0;
   int newCount = 0;
   int newRegularCount = 0;
@@ -1846,16 +2425,76 @@ void handleRuuvi() {
     name.trim();
     if (name.isEmpty()) name = "Scale " + String(newSenso4sCount + 1);
     name = truncateUtf8(name, MAX_RUUVI_NAME_LENGTH);
+
+    String tareKey = "senso_tare" + index;
+    String fullWeightKey = "senso_full" + index;
+    String lowLevelKey = "senso_low" + index;
+    String unitKey = "senso_unit" + index;
+    if (!server.hasArg(tareKey) || !server.hasArg(fullWeightKey) ||
+        !server.hasArg(lowLevelKey) ||
+        !server.hasArg(unitKey)) {
+      server.send(400, "text/plain",
+                  "Missing Senso4s cylinder settings; reload the page and retry");
+      return;
+    }
+    String tareText = server.arg(tareKey);
+    String fullWeightText = server.arg(fullWeightKey);
+    char* tareEnd = nullptr;
+    char* fullWeightEnd = nullptr;
+    float tareWeight = strtof(tareText.c_str(), &tareEnd);
+    float fullWeight = strtof(fullWeightText.c_str(), &fullWeightEnd);
+    float gasCapacity = fullWeight - tareWeight;
+    if (tareEnd == tareText.c_str() || *tareEnd != '\0' ||
+        fullWeightEnd == fullWeightText.c_str() || *fullWeightEnd != '\0' ||
+        !isfinite(tareWeight) || !isfinite(fullWeight) ||
+        tareWeight < 3.0f || tareWeight > 45.0f ||
+        fullWeight <= tareWeight || fullWeight > 75.0f ||
+        gasCapacity > 30.0f) {
+      server.send(400, "text/plain",
+                  "Tare must be 3-45 kg and full weight must allow up to "
+                  "30 kg of gas");
+      return;
+    }
+    String lowText = server.arg(lowLevelKey);
+    String unitText = server.arg(unitKey);
+    for (size_t digit = 0; digit < lowText.length(); digit++) {
+      if (lowText[digit] < '0' || lowText[digit] > '9') {
+        server.send(400, "text/plain", "Invalid low-gas threshold");
+        return;
+      }
+    }
+    for (size_t digit = 0; digit < unitText.length(); digit++) {
+      if (unitText[digit] < '0' || unitText[digit] > '9') {
+        server.send(400, "text/plain", "Invalid weight unit");
+        return;
+      }
+    }
+    int lowThreshold = lowText.toInt();
+    int weightUnit = unitText.toInt();
+    if (lowThreshold < 0 || lowThreshold > 100 ||
+        weightUnit < 0 || weightUnit > 1) {
+      server.send(400, "text/plain",
+                  "Senso4s settings are outside supported ranges");
+      return;
+    }
+    newSenso4sSettings[newSenso4sCount].cylinderTareKg = tareWeight;
+    newSenso4sSettings[newSenso4sCount].fullCylinderWeightKg = fullWeight;
+    newSenso4sSettings[newSenso4sCount].lowLevelThreshold = lowThreshold;
+    newSenso4sSettings[newSenso4sCount].weightUnit = weightUnit;
     newSenso4sIdentifiers[newSenso4sCount] = identifier;
     newSenso4sNames[newSenso4sCount] = name;
     newSenso4sCount++;
   }
 
-  String previousSenso4sIdentifiers[MAX_SENSO4S_DEVICES];
-  Senso4sReading previousSenso4sReadings[MAX_SENSO4S_DEVICES];
+  static String previousIdentifiers[MAX_SENSO4S_DEVICES];
+  static Senso4sReading previousReadings[MAX_SENSO4S_DEVICES];
+  for (int i = 0; i < MAX_SENSO4S_DEVICES; i++) {
+    previousIdentifiers[i] = "";
+    previousReadings[i] = Senso4sReading();
+  }
   for (int i = 0; i < monitoredSenso4sCount; i++) {
-    previousSenso4sIdentifiers[i] = monitoredSenso4sIdentifiers[i];
-    previousSenso4sReadings[i] = monitoredSenso4sReadings[i];
+    previousIdentifiers[i] = monitoredSenso4sIdentifiers[i];
+    previousReadings[i] = monitoredSenso4sReadings[i];
   }
 
   monitoredRuuviCount = newCount;
@@ -1879,23 +2518,34 @@ void handleRuuvi() {
     monitoredSenso4sNames[i] =
       i < monitoredSenso4sCount ? newSenso4sNames[i] : "";
     monitoredSenso4sReadings[i] = Senso4sReading();
+    monitoredSenso4sSettings[i] =
+      i < monitoredSenso4sCount ? newSenso4sSettings[i] : Senso4sSettings();
+    senso4sLastMassPoll[i] = millis();
+    senso4sMassRefreshPending[i] = false;
     if (i >= monitoredSenso4sCount) continue;
 
-    int discoveredIndex = findDiscoveredSenso4s(monitoredSenso4sIdentifiers[i]);
-    if (discoveredIndex >= 0) {
-      monitoredSenso4sReadings[i] = discoveredSenso4s[discoveredIndex];
-      continue;
-    }
+    int previousIndex = -1;
     for (int j = 0; j < MAX_SENSO4S_DEVICES; j++) {
-      if (previousSenso4sIdentifiers[j].equalsIgnoreCase(
+      if (previousIdentifiers[j].equalsIgnoreCase(
             monitoredSenso4sIdentifiers[i])) {
-        monitoredSenso4sReadings[i] = previousSenso4sReadings[j];
+        previousIndex = j;
         break;
       }
     }
+    if (previousIndex >= 0) {
+      monitoredSenso4sReadings[i] = previousReadings[previousIndex];
+    }
+    int discoveredIndex = findDiscoveredSenso4s(monitoredSenso4sIdentifiers[i]);
+    if (discoveredIndex >= 0) {
+      monitoredSenso4sReadings[i] = discoveredSenso4s[discoveredIndex];
+    }
+    monitoredSenso4sReadings[i].measuredGasAvailable = false;
   }
 
-  preferences.begin("iot", false);
+  if (!preferences.begin("iot", false)) {
+    server.send(500, "text/plain", "Could not open sensor settings for saving");
+    return;
+  }
   for (int i = 0; i < monitoredRuuviCount; i++) {
     preferences.putString(("mac" + String(i)).c_str(), monitoredRuuvies[i]);
     preferences.putString(("name" + String(i)).c_str(), monitoredRuuviNames[i]);
@@ -1914,6 +2564,9 @@ void handleRuuvi() {
                           monitoredSenso4sNames[i]);
   }
   preferences.end();
+  for (int i = 0; i < monitoredSenso4sCount; i++) {
+    storeSenso4sConfig(i);
+  }
   server.send(200, "text/html",
     "<p>Saved " + String(monitoredRuuviCount) + " Ruuvi sensor(s) and " +
     String(monitoredSenso4sCount) + " Senso4s scale(s).</p>" +
@@ -1937,16 +2590,69 @@ void handleRuuviScan() {
   bleScan->setInterval(100);
   bleScan->setWindow(99);
   ruuviDiscoveryScanReady = false;
-  BLEScanResults* results =
+  BLEScanResults results =
     bleScan->start(RUUVI_DISCOVERY_SCAN_SECONDS, false);
-  if (results == nullptr) {
-    server.send(502, "application/json",
-                "{\"error\":\"BLE scan returned no results\"}");
-    return;
-  }
-  processRuuviScanResults(*results, true);
+  processRuuviScanResults(results, true);
   ruuviDiscoveryScanReady = true;
   server.send(200, "application/json", "{\"scanning\":false}");
+}
+
+void handleSenso4sAction() {
+  if (!authenticateWebConfig(server)) return;
+  String identifier = server.hasArg("id") ? server.arg("id") : "";
+  identifier.trim();
+  identifier.toUpperCase();
+  if (!isValidSenso4sIdentifier(identifier)) {
+    server.send(400, "text/plain", "Invalid Senso4s identifier");
+    return;
+  }
+  int index = findMonitoredSenso4s(identifier);
+  if (index < 0) {
+    server.send(404, "text/plain", "Select and save this scale first");
+    return;
+  }
+  if (protectPrivacy.bluetoothScanBusy()) {
+    server.send(409, "text/plain",
+                "Classic Bluetooth scanning is in progress; retry shortly");
+    return;
+  }
+
+  String action = server.hasArg("action") ? server.arg("action") : "";
+  String error;
+  if (action == "configure") {
+    if (writeSenso4sCylinderConfig(index, error)) {
+      server.send(200, "text/plain", "Cylinder weights applied to the scale");
+      drawRuuviRows();
+      return;
+    }
+  } else if (action == "refresh") {
+    if (refreshSenso4sCurrentGasMass(index, error)) {
+      senso4sLastMassPoll[index] = millis();
+      senso4sMassRefreshPending[index] = false;
+      float massKg = monitoredSenso4sReadings[index].measuredGasKg;
+      server.send(200, "text/plain",
+                  "Latest gas weight: " + String(massKg, 2) + " kg");
+      drawRuuviRows();
+      return;
+    }
+  } else if (action == "calibrate") {
+    if (!server.hasArg("confirm") || server.arg("confirm") != "removed") {
+      server.send(400, "text/plain",
+                  "Confirm that the cylinder has been removed");
+      return;
+    }
+    if (calibrateSenso4s(index, error)) {
+      server.send(200, "text/plain", "Scale calibration completed");
+      drawRuuviRows();
+      return;
+    }
+  } else {
+    server.send(400, "text/plain", "Unsupported Senso4s action");
+    return;
+  }
+
+  server.send(502, "text/plain",
+              error.isEmpty() ? "Senso4s operation failed" : error);
 }
 
 void handleRuuviScanStatus() {
@@ -1982,6 +2688,33 @@ void handleStatus() {
   RuuviReading reading = monitoredRuuviCount > 0
     ? ruuviReadings[monitoredRuuviIndex % monitoredRuuviCount]
     : ruuviReadings[0];
+  String sensoStatus = "[";
+  for (int i = 0; i < monitoredSenso4sCount; i++) {
+    if (i > 0) sensoStatus += ",";
+    const Senso4sReading& senso = monitoredSenso4sReadings[i];
+    float remainingKg = senso4sRemainingGasKg(i);
+    sensoStatus += "{\"id\":\"" + monitoredSenso4sIdentifiers[i] +
+      "\",\"gas_level\":" + String(senso.gasLevelPercent) +
+      ",\"battery_percent\":" +
+      (senso.batteryAvailable ? String(senso.batteryPercent) : "null") +
+      ",\"remaining_gas_kg\":" +
+      (remainingKg >= 0 ? String(remainingKg, 2) : "null") +
+      ",\"remaining_gas_exact\":" +
+      String(senso.measuredGasAvailable ? "true" : "false") +
+      ",\"low_gas\":" +
+      (senso.gasLevelPercent >= 0
+        ? String(senso.gasLevelPercent <=
+            monitoredSenso4sSettings[i].lowLevelThreshold ? "true" : "false")
+        : "null") +
+      ",\"needs_calibration\":" +
+      String(senso.needsCalibration ? "true" : "false") +
+      ",\"has_error\":" + String(senso.hasError ? "true" : "false") +
+      ",\"error_code\":" +
+      (senso.hasError ? String(senso.errorCode) : "null") +
+      ",\"anomaly_flags\":" + String(senso.anomalyMask) +
+      ",\"rssi\":" + String(senso.rssi) + "}";
+  }
+  sensoStatus += "]";
   server.send(200, "application/json",
     "{\"uptime_ms\":" + String(millis()) +
     ",\"heap\":" + String(ESP.getFreeHeap()) +
@@ -1998,6 +2731,7 @@ void handleStatus() {
     ",\"co2\":" + String(reading.co2) +
     ",\"voc\":" + String(reading.vocIndex) +
     ",\"nox\":" + String(reading.noxIndex) +
+    ",\"senso4s\":" + sensoStatus +
     ",\"discovered_count\":" + String(discoveredRuuviCount) + "}");
 }
 
@@ -2018,6 +2752,7 @@ void setupWebServer() {
   server.on("/system/factory-reset", HTTP_POST, handleFactoryReset);
   server.on("/ruuvi", HTTP_POST, handleRuuvi);
   server.on("/ruuvi/scan", HTTP_GET, handleRuuviScan);
+  server.on("/senso4s/action", HTTP_POST, handleSenso4sAction);
   server.on("/ruuvi/scan-status", HTTP_GET, handleRuuviScanStatus);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/touch/calibrate", HTTP_POST, handleTouchCalibration);
@@ -2099,6 +2834,27 @@ void connectWifi() {
       truncateUtf8(monitoredSenso4sNames[target], MAX_RUUVI_NAME_LENGTH);
     monitoredSenso4sReadings[target] = Senso4sReading();
     monitoredSenso4sReadings[target].identifier = identifier;
+    String suffix = String(target);
+    Senso4sSettings& settings = monitoredSenso4sSettings[target];
+    settings.cylinderTareKg = preferences.getFloat(
+      ("st" + suffix).c_str(), 0.0f);
+    settings.fullCylinderWeightKg = preferences.getFloat(
+      ("sf" + suffix).c_str(), 0.0f);
+    settings.lowLevelThreshold = preferences.getUChar(
+      ("sl" + suffix).c_str(), 10);
+    settings.weightUnit = preferences.getUChar(("su" + suffix).c_str(), 0);
+    float gasCapacityKg =
+      settings.fullCylinderWeightKg - settings.cylinderTareKg;
+    if (!isfinite(settings.cylinderTareKg) ||
+        !isfinite(settings.fullCylinderWeightKg) ||
+        settings.cylinderTareKg < 3.0f || settings.cylinderTareKg > 45.0f ||
+        settings.fullCylinderWeightKg <= settings.cylinderTareKg ||
+        settings.fullCylinderWeightKg > 75.0f || gasCapacityKg > 30.0f) {
+      settings.cylinderTareKg = 0.0f;
+      settings.fullCylinderWeightKg = 0.0f;
+    }
+    if (settings.lowLevelThreshold > 100) settings.lowLevelThreshold = 10;
+    if (settings.weightUnit > 1) settings.weightUnit = 0;
   }
   preferences.end();
 
@@ -2209,6 +2965,7 @@ void loop() {
   }
   protectPrivacy.loop();
   refreshProtectCameraStatuses();
+  if (!portalMode && processPendingSenso4sMass()) drawRuuviRows();
 
   if (!portalMode && !touchCalibrationActive && bootAddressUntil == 0 &&
       displayPageCount() > 1 &&
