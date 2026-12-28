@@ -10,7 +10,7 @@ inline constexpr char NTP_SERVER[] = "fi.pool.ntp.org";
 inline constexpr char TIMEZONE[] = "EET-2EEST,M3.5.0/3,M10.5.0/4";
 
 inline constexpr int BACKLIGHT_PIN = 21;
-inline constexpr int TOUCH_CS = 33;
+inline constexpr int TOUCHSCREEN_CS = 33;
 inline constexpr int TOUCH_IRQ = 36;
 inline constexpr int TOUCH_MOSI = 32;
 inline constexpr int TOUCH_MISO = 39;

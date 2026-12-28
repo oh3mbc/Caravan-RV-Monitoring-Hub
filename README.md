@@ -5,8 +5,9 @@ Firmware for the ESP32-2432S028R 2.8-inch "Cheap Yellow Display" (CYD). It combi
 ## Features
 
 - ILI9341 240 x 320 TFT dashboard
-- RuuviTag and Ruuvi Air BLE sensor support
-- Nearby-device scanning and selection for Ruuvi sensors and Senso4s gas scales
+- RuuviTag, Ruuvi Air, and unencrypted BTHome v2 BLE sensor support
+- Local battery-voltage polling from a Gen1 Shelly UNI
+- Unified nearby-device scanning and selection for supported sensors and Senso4s gas scales
 - UniFi Protect privacy control using BLE, Classic Bluetooth, or IP ping presence
 - XPT2046 resistive touchscreen
 - Wi-Fi station mode with an on-device setup portal
@@ -65,7 +66,7 @@ With no saved credentials, the device starts an access point named `ESP32-IoT` w
 2. Open `http://192.168.4.1`.
 3. Sign in with username `admin` and password `admin`.
 
-The LCD also displays the setup SSID, password, and configuration URL.
+The setup portal opens a dedicated Wi-Fi page so you can enter your network name and password. Save the credentials, then reboot the device to connect. The LCD also displays the setup SSID, password, and configuration URL.
 
 After Wi-Fi credentials are saved and the device is rebooted, the configuration page is available at `http://<device-ip>/`. Authentication uses the saved SSID as the username and the saved Wi-Fi password as the password. An open network uses a blank password.
 
@@ -101,13 +102,27 @@ As a physical alternative, hold the ESP32 **BOOT** button for five seconds. Rele
 Open `http://<device-ip>/` and use the **Nearby sensors** section.
 
 1. Select **Scan nearby**.
-2. Expand the nearby-device list and select up to four Ruuvi devices.
-3. Assign each Ruuvi device a name of up to seven characters and select the measurements to show.
-4. Select up to two Senso4s scales, assign them names of up to seven characters, and configure each cylinder's tare weight, full gross weight, low-gas threshold, and displayed weight unit.
+2. Expand the unified nearby-device list and select up to four supported sensors.
+3. Assign each sensor a name of up to seven characters and select the measurements to show.
+4. Select up to two Senso4s scales to monitor and assign names of up to seven characters. Use the Senso4s app for scale configuration and calibration.
 
-Ruuvi and Senso4s selections and cylinder weights are saved across restarts. Enter the cylinder tare and full gross weight; the firmware derives the net gas capacity and can apply that configuration to the scale. Live gas percentage comes from BLE advertisements. For battery conservation, the firmware reads the scale's GATT history stream once after startup and then every four hours (or on manual refresh/configuration/calibration), retaining only its newest measured gas mass rather than the history. It does not open a connection merely because the percentage changes. Until an exact mass reading is available, the display estimates remaining gas from percentage and configured capacity. Calibration is available only in the authenticated web configuration and requires removing the cylinder from the scale first. The LCD is display-only.
+Ruuvi and Senso4s monitor selections and names are saved across restarts. The hub passively reads Senso4s BLE advertisements and does not connect to scales or modify their settings. The **Resources** page shows advertised gas percentage, scale battery level, and status for up to two bottles; cylinder weights and precise gas-mass history are managed in the Senso4s app.
 
-Both Senso4s Basic and Plus are supported for core gas monitoring, cylinder configuration, and calibration. Plus additionally reports temperature, incline, and motion anomalies and supports Caravanning mode. Basic is intended for stationary installations and does not provide those Plus-only features.
+To show RV battery voltage and a charging indicator, enter the Gen1 Shelly UNI's IPv4 address in **RV battery (Shelly UNI)** on the configuration page. The hub polls its local `/status` endpoint every 10 seconds and displays the ADC voltage on the **Resources** page. Give the Shelly a reserved IP address and configure its ADC range appropriately. The status shows **Charging** in green at or above the configured voltage threshold, and **Not charging** in red below it. The threshold defaults to 13.2 V, is configurable from 0.1 to 30.0 V in the same web form, and is saved across restarts. This voltage-based indicator does not measure charging current or battery state of charge.
+
+### Home Assistant
+
+The hub supports [Home Assistant MQTT discovery](https://www.home-assistant.io/integrations/mqtt/), not the ESPHome native API. Home Assistant's MQTT integration must connect to the same broker, with discovery enabled and its default `homeassistant` discovery prefix and `homeassistant/status` birth topic. Both subnets must be able to reach the broker.
+
+1. In the hub's web page, open **Home Assistant MQTT** and enter the broker's hostname or IPv4 address, port (usually `1883`), and broker username and password if required. Leave the password blank to keep the existing one.
+2. Save the settings and check that the connection shows **connected** after refreshing the page.
+3. In Home Assistant, open **Settings > Devices & services > MQTT** and find **Caravan RV Monitoring Hub**. Its entities appear automatically; readings can take up to a minute to arrive.
+
+The integration exposes configured Ruuvi/BTHome measurements, reported sensor batteries, Senso4s gas and scale batteries, and RV battery voltage and threshold-based charging status. It publishes all supported measurements, regardless of which are selected for the LCD. Readings are not retained, and old BLE readings stop being published after five minutes; entities expire after three minutes without an update. A removed sensor's existing Home Assistant entities expire and can be removed manually. Discovery is republished after a hub reconnect or the default Home Assistant MQTT birth message.
+
+**Security:** This connection uses unencrypted MQTT; broker credentials and readings are visible on the network path. Use it only on a trusted network or an encrypted tunnel, not directly over the internet. TLS-enabled brokers are not supported. The configuration page also uses HTTP. Leave the broker hostname blank to disable MQTT.
+
+Both Senso4s Basic and Plus are supported for passive gas monitoring. Plus additionally reports temperature, incline, and motion anomalies and supports Caravanning mode. Basic is intended for stationary installations and does not provide those Plus-only features.
 
 Senso4s discovery uses community-documented advertisement fields and should be validated with the target scales:
 
@@ -117,24 +132,28 @@ Senso4s discovery uses community-documented advertisement fields and should be v
 
 ### Display
 
-- Up to three regular RuuviTags appear together on their own page.
-- After a valid reading is received, Ruuvi Air has a separate full-screen page showing its selected measurements and, optionally, the air-quality score with an arc that gradients from red at 0 to green at 100; it is not shown when no Ruuvi Air is detected.
+- The **Air quality** page shows Ruuvi Air measurements and, optionally, a large color-coded air-quality score. It appears after a valid reading is received.
+- Regular RuuviTags and BTHome v2 thermometers appear on **Environment** pages, with up to three sensors per page. Centered measurements show values and units without names, using the largest font that fits each sensor's space. BTHome battery percentage is shown automatically.
 - The Ruuvi Air page shows the configured sensor name, if provided; it does not add a default name. Regular tags, including one named **Outside**, remain on their own page.
-- Ruuvi Air measurement order matches regular tags: temperature, humidity, pressure, PM2.5, CO2, followed by VOC, NOx, and absolute humidity. Choose measurements and the score in the web settings.
+- Sensor and scale names are left-aligned.
+- Ruuvi Air shows unlabeled values in this order: CO2, PM2.5, temperature, humidity, pressure, followed by VOC, NOx, and absolute humidity. Measurement values share the largest font size that fits; the score uses a fixed large font. Choose measurements and the score in the web settings.
+- The **Resources** page shares space equally between each bottle and the RV battery. Scale battery percentage appears beside its name when available.
+- The **Security** page provides Protect privacy controls.
 - A dedicated clock page shows time, date, weekday, and Wi-Fi status.
-- Senso4s scales appear after the Ruuvi pages and show name, gas percentage, calculated remaining mass, battery percentage, and status information.
+- Sensor battery percentage or voltage is shown where reported; Ruuvi Air format 6 does not report battery information.
 
 Temperature readings are green; other sensor readings are yellow. The portrait dashboard uses a dark, centered layout.
 
 Display pages advance every ten seconds. Touching a non-control area advances immediately. Tapping a Protect or page control performs its action without advancing the page.
 
-### Supported Ruuvi Formats
+### Supported Sensor Formats
 
 | Format | Measurements |
 | --- | --- |
 | 6: Ruuvi Air | Temperature, humidity, pressure, PM2.5 (µg/m³), CO2 (ppm), VOC index, NOx index |
 | 5: RAWv2 RuuviTag | Temperature, humidity, pressure |
 | 3: RAWv1 RuuviTag | Temperature, humidity, pressure |
+| BTHome v2 (unencrypted) | Temperature, humidity, battery percentage; intended for LYWSD03MMC B1.4 |
 
 ## UniFi Protect Privacy Control
 
@@ -143,10 +162,10 @@ The web configuration page includes a **UniFi Protect privacy** section.
 1. Enter the UniFi OS console host and Protect account credentials.
 2. Save the settings.
 3. Select **Discover cameras**.
-4. Select up to four cameras.
+4. Select up to three cameras.
 
 Selected camera IDs and names are saved in NVS and displayed on the LCD Protect page.
-If upgrading from a version with more than four selected cameras, reduce the selection to four and save it. Until then, all previously selected cameras remain controlled, but only the first four appear on the LCD.
+If upgrading from a version with more than three selected cameras, reduce the selection to three and save it. Until then, all previously selected cameras remain controlled, but only the first three appear on the LCD. The LCD shows the visible and total camera counts, and the web page displays a warning.
 
 ### Presence Sources
 
@@ -170,7 +189,7 @@ If privacy was already active before the firmware saved the camera's original se
 
 The LCD Protect page provides:
 
-- Camera names and larger privacy statuses on separate lines; **PRIVACY ON** is green and **PRIVACY OFF** is blue. Up to four cameras are shown together on one Protect page.
+- Camera names and privacy statuses on separate lines; **PRIVACY ON** is green and **PRIVACY OFF** is blue. Up to three cameras are shown together on one Protect page.
 - **PRIV ON** - manually enable privacy
 - **PRIV OFF** - manually disable privacy
 - **AUTO** - restore presence-based control

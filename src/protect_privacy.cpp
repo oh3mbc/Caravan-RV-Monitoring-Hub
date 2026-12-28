@@ -11,7 +11,6 @@
 #include <cstring>
 
 namespace {
-constexpr int MAX_SELECTABLE_CAMERAS = 4;
 constexpr unsigned long BLE_SCAN_INTERVAL_MS = 10000;
 constexpr unsigned long CLASSIC_SCAN_INTERVAL_MS = 20000;
 constexpr unsigned long IP_PING_INTERVAL_MS = 2500;
@@ -597,25 +596,12 @@ bool ProtectPrivacy::getCameraStatus(int index, String& name, String& status) {
     return false;
   }
 
+  DynamicJsonDocument camera(8192);
   String response;
-  if (!getCamera(cameraIds_[index], response)) {
+  if (!getCamera(cameraIds_[index], camera, response)) {
     status = response.isEmpty()
       ? "Status unavailable: Protect request failed"
       : "Status unavailable: " + response;
-    return false;
-  }
-
-  StaticJsonDocument<128> filter;
-  filter["name"] = true;
-  filter["privacyZones"] = true;
-  filter["micVolume"] = true;
-  DynamicJsonDocument camera(8192);
-  DeserializationError parseError = deserializeJson(
-    camera, response, DeserializationOption::Filter(filter));
-  if (parseError) {
-    Serial.printf("Protect: camera status parse failed for %s (%s)\n",
-                  cameraIds_[index].c_str(), parseError.c_str());
-    status = "Status unavailable: invalid camera data";
     return false;
   }
 
@@ -762,11 +748,17 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     cameraListHtml = "<p>Discover cameras to choose which ones to control.</p>";
   }
 
+  String cameraLimitWarning = cameraCount_ > MAX_SELECTABLE_CAMERAS
+    ? "<p>More than three cameras are currently selected. All remain controlled "
+      "until you save a selection of at most three; only the first three appear "
+      "on the LCD.</p>"
+    : "";
   String html =
     "<h2>UniFi Protect privacy</h2>"
     "<p>Controller state: <strong>" +
     String(privacyActive_ ? "privacy active" : "inactive") +
     "</strong>; selected cameras: " + String(cameraCount_) + ".</p>"
+    + cameraLimitWarning +
     "<p>When any enabled presence source is detected, selected cameras enter "
     "full-frame privacy and mute their microphones. Four consecutive misses "
     "restore saved camera settings.</p>"
@@ -799,7 +791,7 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "' placeholder='192.168.1.50, 192.168.1.51'></label>"
     "<p>Leave empty for no IP pings. Up to twelve addresses are supported.</p>"
     "</fieldset>"
-    "<fieldset><legend>Protect cameras (select up to four)</legend>"
+    "<fieldset><legend>Protect cameras (select up to three)</legend>"
     "<input type='hidden' name='camera_names' id='camera-names' value='{}'>"
     "<button type='button' onclick='discoverProtectCameras(this)'>"
     "Discover cameras</button>"
@@ -825,22 +817,22 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "for(const c of d.cameras){found.add(c.id);"
     "appendCamera(c.id,c.name||'Unnamed camera',selected.has(c.id))}"
     "selected.forEach(id=>{if(!found.has(id))appendCamera(id,selectedNames.get(id)||'Saved camera',true)});"
-    "status.textContent=d.cameras.length+' cameras found. Select up to four.';"
+    "status.textContent=d.cameras.length+' cameras found. Select up to three.';"
     "}catch(e){status.textContent=e.message}finally{button.disabled=false}}"
     "document.getElementById('protect-form').addEventListener('submit',e=>{"
     "const names={};const box=document.getElementById('protect-cameras');"
     "const selected=box.querySelectorAll(\"input[name='camera_id']:checked\");"
-    "if(selected.length>4){e.preventDefault();"
-    "document.getElementById('protect-camera-status').textContent='Select no more than four cameras.';return}"
+    "if(selected.length>3){e.preventDefault();"
+    "document.getElementById('protect-camera-status').textContent='Select no more than three cameras.';return}"
     "selected.forEach(x=>names[x.value]=x.dataset.cameraName||'');"
     "document.getElementById('camera-names').value=JSON.stringify(names)});"
     "document.getElementById('protect-cameras').addEventListener('change',e=>{"
     "const box=document.getElementById('protect-cameras');"
     "const status=document.getElementById('protect-camera-status');"
     "const count=box.querySelectorAll(\"input[name='camera_id']:checked\").length;"
-    "if(count>4){if(e.target.checked)e.target.checked=false;"
-    "status.textContent='Select no more than four cameras.';return}"
-    "status.textContent='Select up to four cameras to control.'});"
+    "if(count>3){if(e.target.checked)e.target.checked=false;"
+    "status.textContent='Select no more than three cameras.';return}"
+    "status.textContent='Select up to three cameras to control.'});"
     "</script></fieldset>"
     "<button type='submit'>Save Protect settings</button></form>"
     "<p>Credentials are sent over plain HTTP on the local network and stored "
@@ -1158,7 +1150,7 @@ void ProtectPrivacy::handleSave() {
   }
   if (!parseList(submittedCameraIds, newCameras, MAX_SELECTABLE_CAMERAS,
                  newCameraCount, false, true)) {
-    server_->send(400, "text/plain", "Invalid camera list (maximum four)");
+    server_->send(400, "text/plain", "Invalid camera list (maximum three)");
     return;
   }
   String newCameraNames[MAX_CAMERAS];
@@ -1398,7 +1390,8 @@ void ProtectPrivacy::handleClassicDevices() {
 bool ProtectPrivacy::protectRequest(const String& method, const String& path,
                                    const String& payload, String& response,
                                    int& statusCode, JsonArray* cameraOutput,
-                                   size_t* cameraCount, bool* camerasFound) {
+                                   size_t* cameraCount, bool* camerasFound,
+                                   DynamicJsonDocument* cameraSettingsOutput) {
   bool wasInitialized = BLEDevice::getInitialized();
   if (wasInitialized && !pauseBluetoothForProtect()) {
     statusCode = 0;
@@ -1408,7 +1401,7 @@ bool ProtectPrivacy::protectRequest(const String& method, const String& path,
 
   bool success = protectRequestWithBluetoothPaused(
     method, path, payload, response, statusCode, cameraOutput,
-    cameraCount, camerasFound);
+    cameraCount, camerasFound, cameraSettingsOutput);
   if (wasInitialized && !resumeBluetoothAfterProtect()) {
     if (!response.isEmpty()) response += "; ";
     response += "Bluetooth could not be restarted after the Protect request";
@@ -1456,7 +1449,8 @@ bool ProtectPrivacy::protectRequestWithBluetoothPaused(
                                    const String& method, const String& path,
                                    const String& payload, String& response,
                                    int& statusCode, JsonArray* cameraOutput,
-                                   size_t* cameraCount, bool* camerasFound) {
+                                   size_t* cameraCount, bool* camerasFound,
+                                   DynamicJsonDocument* cameraSettingsOutput) {
   if (WiFi.status() != WL_CONNECTED || host_.isEmpty() ||
       username_.isEmpty() || password_.isEmpty()) {
     statusCode = 0;
@@ -1665,6 +1659,40 @@ bool ProtectPrivacy::protectRequestWithBluetoothPaused(
     protectCsrfToken_ = "";
     protectSessionStarted_ = 0;
   }
+  if (cameraSettingsOutput != nullptr) {
+    if (statusCode < 200 || statusCode >= 300) {
+      response = request.getString();
+      request.end();
+      return false;
+    }
+    if (declaredLength <= 0 || !transferEncoding.isEmpty()) {
+      response = "Protect camera response has unsupported framing "
+        "(Content-Length " + String(declaredLength) +
+        ", Transfer-Encoding " +
+        (transferEncoding.isEmpty() ? "none" : transferEncoding) + ")";
+      request.end();
+      return false;
+    }
+    WiFiClient* stream = request.getStreamPtr();
+    if (stream == nullptr) {
+      response = "Could not access the Protect camera response stream";
+      request.end();
+      return false;
+    }
+    StaticJsonDocument<128> filter;
+    filter["name"] = true;
+    filter["privacyZones"] = true;
+    filter["micVolume"] = true;
+    DeserializationError parseError = deserializeJson(
+      *cameraSettingsOutput, *stream, DeserializationOption::Filter(filter));
+    request.end();
+    if (parseError) {
+      response = "Could not parse Protect camera response (" +
+        String(parseError.c_str()) + ")";
+      return false;
+    }
+    return true;
+  }
   if (cameraOutput != nullptr) {
     if (cameraCount == nullptr || camerasFound == nullptr) {
       response = "Camera parser output was not initialized";
@@ -1733,10 +1761,13 @@ bool ProtectPrivacy::protectRequestWithBluetoothPaused(
   return statusCode >= 200 && statusCode < 300;
 }
 
-bool ProtectPrivacy::getCamera(const String& cameraId, String& response) {
+bool ProtectPrivacy::getCamera(const String& cameraId,
+                               DynamicJsonDocument& camera,
+                               String& response) {
   int statusCode = 0;
   bool success = protectRequest("GET",
-    "/proxy/protect/api/cameras/" + cameraId, "", response, statusCode);
+    "/proxy/protect/api/cameras/" + cameraId, "", response, statusCode,
+    nullptr, nullptr, nullptr, &camera);
   if (!success) {
     Serial.printf("Protect: camera %s GET failed with HTTP %d: %s\n",
                   cameraId.c_str(), statusCode, response.c_str());
@@ -1776,20 +1807,9 @@ bool ProtectPrivacy::setCameraPrivacy(const String& cameraId, bool enable) {
   if (!enable) return restoreCamera(cameraId);
 
   if (index < 0) {
-    String cameraResponse;
-    if (!getCamera(cameraId, cameraResponse)) return false;
-    StaticJsonDocument<64> filter;
-    filter["privacyZones"] = true;
-    filter["micVolume"] = true;
     DynamicJsonDocument camera(8192);
-    DeserializationError parseError = deserializeJson(
-      camera, cameraResponse, DeserializationOption::Filter(filter));
-    if (parseError) {
-      Serial.printf("Protect: invalid camera data for %s (%s, %u bytes)\n",
-        cameraId.c_str(), parseError.c_str(),
-        static_cast<unsigned>(cameraResponse.length()));
-      return false;
-    }
+    String cameraResponse;
+    if (!getCamera(cameraId, camera, cameraResponse)) return false;
 
     String zones = MISSING_JSON_VALUE;
     String mic = MISSING_JSON_VALUE;
@@ -1842,20 +1862,9 @@ bool ProtectPrivacy::setCameraPrivacy(const String& cameraId, bool enable) {
 bool ProtectPrivacy::restoreCamera(const String& cameraId) {
   int index = snapshotIndex(cameraId);
   if (index < 0) {
-    String cameraResponse;
-    if (!getCamera(cameraId, cameraResponse)) return false;
-
-    StaticJsonDocument<64> filter;
-    filter["privacyZones"] = true;
-    filter["micVolume"] = true;
     DynamicJsonDocument camera(8192);
-    DeserializationError parseError = deserializeJson(
-      camera, cameraResponse, DeserializationOption::Filter(filter));
-    if (parseError) {
-      Serial.printf("Protect: cannot parse %s without saved settings (%s)\n",
-                    cameraId.c_str(), parseError.c_str());
-      return false;
-    }
+    String cameraResponse;
+    if (!getCamera(cameraId, camera, cameraResponse)) return false;
     if (!camera["privacyZones"].is<JsonArray>() ||
         !camera.containsKey("micVolume")) {
       Serial.printf("Protect: cannot restore %s without saved settings; "

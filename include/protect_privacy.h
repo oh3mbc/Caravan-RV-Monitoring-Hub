@@ -8,9 +8,9 @@
 #include <ping/ping_sock.h>
 
 bool authenticateWebConfig(WebServer& webServer);
-
 class ProtectPrivacy {
 public:
+  static constexpr int MAX_SELECTABLE_CAMERAS = 3;
   void begin();
   void registerRoutes(WebServer& webServer);
   String settingsHtml(const String& bleCandidatesHtml) const;
@@ -100,15 +100,18 @@ private:
                       const String& payload, String& response,
                       int& statusCode, JsonArray* cameraOutput = nullptr,
                       size_t* cameraCount = nullptr,
-                      bool* camerasFound = nullptr);
+                      bool* camerasFound = nullptr,
+                      DynamicJsonDocument* cameraSettingsOutput = nullptr);
   bool protectRequestWithBluetoothPaused(const String& method,
                       const String& path, const String& payload,
                       String& response, int& statusCode,
                       JsonArray* cameraOutput, size_t* cameraCount,
-                      bool* camerasFound);
+                      bool* camerasFound,
+                      DynamicJsonDocument* cameraSettingsOutput);
   bool pauseBluetoothForProtect();
   bool resumeBluetoothAfterProtect();
-  bool getCamera(const String& cameraId, String& response);
+  bool getCamera(const String& cameraId, DynamicJsonDocument& camera,
+                 String& response);
   bool patchCamera(const String& cameraId, const String& payload);
   bool isPresenceConfigured() const;
   bool isPresent(unsigned long now) const;
