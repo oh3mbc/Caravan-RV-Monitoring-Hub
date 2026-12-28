@@ -18,6 +18,7 @@
 
 #include "config.h"
 #include "display_fonts.h"
+#include "privacy_indicator.h"
 #include "protect_privacy.h"
 
 TFT_eSPI display;
@@ -52,6 +53,8 @@ constexpr int MAX_SENSO4S_CANDIDATES =
 constexpr int MAX_DISCOVERED_BLE_DEVICES = 32;
 constexpr int MAX_PROTECT_CAMERAS = 8;
 constexpr int MAX_VISIBLE_PROTECT_CAMERAS = ProtectPrivacy::MAX_SELECTABLE_CAMERAS;
+constexpr uint32_t PROTECT_STATUS_INTERVAL_MS = 20000;
+constexpr uint32_t PROTECT_STATUS_MAX_AGE_MS = 300000;
 constexpr size_t MAX_RUUVI_NAME_LENGTH = 7;
 constexpr uint8_t SENSO4S_ANOMALY_TEMPERATURE = 1 << 0;
 constexpr uint8_t SENSO4S_ANOMALY_INCLINE = 1 << 1;
@@ -108,9 +111,13 @@ DiscoveredBleDevice discoveredBleDevices[MAX_DISCOVERED_BLE_DEVICES];
 int discoveredBleDeviceCount = 0;
 String protectCameraNames[MAX_PROTECT_CAMERAS];
 String protectCameraStatuses[MAX_PROTECT_CAMERAS];
+String protectStatusCameraIds[MAX_PROTECT_CAMERAS];
+uint32_t protectStatusUpdatedAt[MAX_PROTECT_CAMERAS] = {};
+uint32_t protectStatusRevision = 0;
 uint8_t protectStatusRetryCounts[MAX_PROTECT_CAMERAS] = {};
 int protectStatusIndex = 0;
 int protectStatusCameraCount = -1;
+bool protectStatusWifiConnected = false;
 unsigned long nextProtectStatusUpdate = 0;
 String protectActionMessage;
 int pressedProtectButton = -1;
@@ -382,6 +389,7 @@ static void drawTouchCalibrationPage();
 static void drawSetupPortalPage();
 static void drawBootingAddressScreen();
 static void refreshProtectCameraStatuses();
+static void updatePrivacyIndicator();
 static void beginTouchCalibration();
 static bool mapTouchPoint(const TS_Point& point, int& x, int& y);
 static TS_Point stableTouchPoint();
@@ -1150,6 +1158,17 @@ static TS_Point stableTouchPoint() {
   return TS_Point(sumX / samples, sumY / samples, sumZ / samples);
 }
 
+static void invalidateProtectCameraStatuses() {
+  for (int i = 0; i < MAX_PROTECT_CAMERAS; i++) {
+    protectCameraStatuses[i] = "Status pending";
+    protectStatusUpdatedAt[i] = 0;
+    protectStatusRetryCounts[i] = 0;
+  }
+  protectStatusIndex = 0;
+  nextProtectStatusUpdate = 0;
+  updatePrivacyIndicator();
+}
+
 static void handleTouchPoint(const TS_Point& point) {
   if (touchCalibrationActive) {
     captureTouchCalibrationPoint(point);
@@ -1169,42 +1188,30 @@ static void handleTouchPoint(const TS_Point& point) {
       pressedProtectButton = 0;
       protectActionMessage = "Applying privacy ON";
       drawProtectPage();
+      invalidateProtectCameraStatuses();
       String error;
       bool success = protectPrivacy.setManualPrivacy(true, error);
       protectActionMessage = success ? "Privacy forced on" :
         (error.indexOf("will retry") >= 0 ? "ON pending; retrying" : "Privacy ON failed");
-      if (success) {
-        for (int i = 0; i < protectPrivacy.controlledCameraCount(); i++) {
-          protectCameraStatuses[i] = "Privacy on; microphone muted";
-        }
-      }
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
     } else if (y >= 232 && y < 288 && x < 160) {
       pressedProtectButton = 1;
       protectActionMessage = "Applying privacy OFF";
       drawProtectPage();
+      invalidateProtectCameraStatuses();
       String error;
       bool success = protectPrivacy.setManualPrivacy(false, error);
       protectActionMessage = success ? "Privacy forced off" :
         (error.indexOf("will retry") >= 0 ? "OFF pending; retrying" : "Privacy OFF failed");
-      if (success) {
-        for (int i = 0; i < protectPrivacy.controlledCameraCount(); i++) {
-          protectCameraStatuses[i] = "Status pending";
-        }
-      }
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
     } else if (y >= 232 && y < 288) {
       pressedProtectButton = 2;
       protectActionMessage = "Returning to automatic";
       drawProtectPage();
+      invalidateProtectCameraStatuses();
       String error;
       bool success = protectPrivacy.setAutomaticMode(error);
       protectActionMessage = success ? "Automatic mode selected" : "AUTO failed";
-      if (success) {
-        for (int i = 0; i < protectPrivacy.controlledCameraCount(); i++) {
-          protectCameraStatuses[i] = "Status pending";
-        }
-      }
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
     } else {
       advanceDisplayPage();
@@ -1212,11 +1219,6 @@ static void handleTouchPoint(const TS_Point& point) {
     }
 
     pressedProtectButton = -1;
-    for (int i = 0; i < MAX_PROTECT_CAMERAS; i++) {
-      protectStatusRetryCounts[i] = 0;
-    }
-    protectStatusIndex = 0;
-    nextProtectStatusUpdate = millis() + 5000;
     lastDisplayPageChange = millis();
     drawProtectPage();
     return;
@@ -1225,30 +1227,38 @@ static void handleTouchPoint(const TS_Point& point) {
 }
 
 static void refreshProtectCameraStatuses() {
+  bool wifiConnected = WiFi.status() == WL_CONNECTED;
+  if (protectStatusWifiConnected != wifiConnected) {
+    protectStatusWifiConnected = wifiConnected;
+    invalidateProtectCameraStatuses();
+  }
   if (portalMode || touchCalibrationActive || bootAddressUntil != 0) return;
 
   int cameraCount = protectPrivacy.controlledCameraCount();
-  if (protectStatusCameraCount != cameraCount) {
-    protectStatusCameraCount = cameraCount;
-    protectStatusIndex = 0;
-    nextProtectStatusUpdate = 0;
-    for (int i = 0; i < MAX_PROTECT_CAMERAS; i++) {
-      protectCameraNames[i] = "";
-      protectCameraStatuses[i] = "";
-      protectStatusRetryCounts[i] = 0;
-    }
-    if (displayPageIndex >= displayPageCount()) displayPageIndex = 0;
-    drawRuuviRows();
+  bool camerasChanged = protectStatusCameraCount != cameraCount;
+  for (int i = 0; i < cameraCount && !camerasChanged; i++) {
+    camerasChanged = protectStatusCameraIds[i] != protectPrivacy.controlledCameraId(i);
   }
-  if (cameraCount == 0 ||
-      displayPageIndex < protectPageIndex() ||
-      displayPageIndex >= clockPageIndex()) return;
+  uint32_t revision = protectPrivacy.cameraStatusRevision();
+  if (camerasChanged || protectStatusRevision != revision) {
+    protectStatusCameraCount = cameraCount;
+    protectStatusRevision = revision;
+    for (int i = 0; i < MAX_PROTECT_CAMERAS; i++) {
+      protectStatusCameraIds[i] = i < cameraCount
+        ? protectPrivacy.controlledCameraId(i) : "";
+      protectCameraNames[i] = "";
+    }
+    invalidateProtectCameraStatuses();
+    if (displayPageIndex >= displayPageCount()) displayPageIndex = 0;
+    if (camerasChanged) drawRuuviRows();
+  }
+  if (cameraCount == 0 || protectPrivacy.bluetoothScanBusy()) return;
 
   unsigned long now = millis();
   if (static_cast<int32_t>(now - nextProtectStatusUpdate) < 0) return;
   if (protectStatusIndex >= cameraCount) {
     protectStatusIndex = 0;
-    nextProtectStatusUpdate = now + 30000;
+    nextProtectStatusUpdate = now + PROTECT_STATUS_INTERVAL_MS;
     return;
   }
 
@@ -1260,20 +1270,50 @@ static void refreshProtectCameraStatuses() {
   if (!statusAvailable && protectStatusRetryCounts[protectStatusIndex] == 0) {
     protectStatusRetryCounts[protectStatusIndex] = 1;
     protectCameraStatuses[protectStatusIndex] = "Status retrying";
+    protectStatusUpdatedAt[protectStatusIndex] = 0;
     nextProtectStatusUpdate = millis() + 5000;
-    drawProtectPage();
+    if (displayPageIndex == protectPageIndex()) drawProtectPage();
     return;
   }
   protectStatusRetryCounts[protectStatusIndex] = 0;
   protectCameraStatuses[protectStatusIndex] = status;
+  protectStatusUpdatedAt[protectStatusIndex] = millis();
   protectStatusIndex++;
   unsigned long refreshedAt = millis();
-  nextProtectStatusUpdate = refreshedAt + 5000;
+  nextProtectStatusUpdate = refreshedAt + PROTECT_STATUS_INTERVAL_MS;
   if (protectStatusIndex >= cameraCount) {
     protectStatusIndex = 0;
-    nextProtectStatusUpdate = refreshedAt + 30000;
   }
-  drawProtectPage();
+  if (displayPageIndex == protectPageIndex()) drawProtectPage();
+}
+
+static void updatePrivacyIndicator() {
+  PrivacyIndicatorColor color = PrivacyIndicatorColor::Blue;
+  int count = protectPrivacy.controlledCameraCount();
+  if (!portalMode && WiFi.status() == WL_CONNECTED && count > 0) {
+    CameraPrivacyState states[MAX_PROTECT_CAMERAS] = {};
+    uint32_t now = millis();
+    for (int i = 0; i < count; i++) {
+      bool fresh = protectStatusCameraIds[i] == protectPrivacy.controlledCameraId(i) &&
+        now - protectStatusUpdatedAt[i] <= PROTECT_STATUS_MAX_AGE_MS;
+      if (fresh && protectCameraStatuses[i].startsWith("Privacy on")) {
+        states[i] = CameraPrivacyState::On;
+      } else if (fresh && (protectCameraStatuses[i].startsWith("Privacy off") ||
+                           protectCameraStatuses[i].startsWith("Mixed state"))) {
+        states[i] = CameraPrivacyState::Off;
+      }
+    }
+    color = selectPrivacyIndicator(states, count);
+  }
+  static int lastColor = -1;
+  if (lastColor == static_cast<int>(color)) return;
+  digitalWrite(Config::LED_RED_PIN, HIGH);
+  digitalWrite(Config::LED_GREEN_PIN, HIGH);
+  digitalWrite(Config::LED_BLUE_PIN, HIGH);
+  if (color == PrivacyIndicatorColor::Red) digitalWrite(Config::LED_RED_PIN, LOW);
+  else if (color == PrivacyIndicatorColor::Green) digitalWrite(Config::LED_GREEN_PIN, LOW);
+  else digitalWrite(Config::LED_BLUE_PIN, LOW);
+  lastColor = static_cast<int>(color);
 }
 
 void drawLiveStatus() {
@@ -2998,6 +3038,13 @@ void connectWifi() {
 void setup() {
   Serial.begin(Config::SERIAL_BAUD);
   pinMode(Config::BOOT_BUTTON_PIN, INPUT_PULLUP);
+  digitalWrite(Config::LED_RED_PIN, HIGH);
+  digitalWrite(Config::LED_GREEN_PIN, HIGH);
+  digitalWrite(Config::LED_BLUE_PIN, HIGH);
+  pinMode(Config::LED_RED_PIN, OUTPUT);
+  pinMode(Config::LED_GREEN_PIN, OUTPUT);
+  pinMode(Config::LED_BLUE_PIN, OUTPUT);
+  updatePrivacyIndicator();
   pinMode(Config::BACKLIGHT_PIN, OUTPUT);
   digitalWrite(Config::BACKLIGHT_PIN, HIGH);
 
@@ -3085,6 +3132,7 @@ void loop() {
   }
   protectPrivacy.loop();
   refreshProtectCameraStatuses();
+  updatePrivacyIndicator();
   if (!portalMode && !touchCalibrationActive && bootAddressUntil == 0 &&
       displayPageCount() > 1 &&
       millis() - lastDisplayPageChange >= Config::DISPLAY_PAGE_MS) {

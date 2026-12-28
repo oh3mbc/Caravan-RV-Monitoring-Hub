@@ -572,6 +572,10 @@ String ProtectPrivacy::controlledCameraId(int index) const {
   return cameraIds_[index];
 }
 
+uint32_t ProtectPrivacy::cameraStatusRevision() const {
+  return cameraStatusRevision_;
+}
+
 bool ProtectPrivacy::isBleAddressSelected(const String& address) const {
   for (int i = 0; i < bleAddressCount_; i++) {
     if (bleAddresses_[i].equalsIgnoreCase(address)) return true;
@@ -1777,6 +1781,7 @@ bool ProtectPrivacy::getCamera(const String& cameraId,
 
 bool ProtectPrivacy::patchCamera(const String& cameraId,
                                 const String& payload) {
+  cameraStatusRevision_++;
   String response;
   int statusCode = 0;
   bool success = protectRequest("PATCH",

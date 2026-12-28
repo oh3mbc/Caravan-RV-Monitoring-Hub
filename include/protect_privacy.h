@@ -20,6 +20,7 @@ public:
   void observeBleAddress(const String& address);
   int controlledCameraCount() const;
   String controlledCameraId(int index) const;
+  uint32_t cameraStatusRevision() const;
   bool isBleAddressSelected(const String& address) const;
   bool getCameraStatus(int index, String& name, String& status);
   String controlModeLabel() const;
@@ -47,6 +48,7 @@ private:
   String cameraIds_[MAX_CAMERAS];
   String cameraNames_[MAX_CAMERAS];
   int cameraCount_ = 0;
+  uint32_t cameraStatusRevision_ = 0;
   String bleAddresses_[MAX_PRESENCE_ADDRESSES];
   int bleAddressCount_ = 0;
   String classicAddresses_[MAX_PRESENCE_ADDRESSES];

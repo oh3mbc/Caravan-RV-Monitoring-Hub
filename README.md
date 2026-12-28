@@ -139,6 +139,7 @@ Senso4s discovery uses community-documented advertisement fields and should be v
 - Ruuvi Air shows unlabeled values in this order: CO2, PM2.5, temperature, humidity, pressure, followed by VOC, NOx, and absolute humidity. Measurement values share the largest font size that fits; the score uses a fixed large font. Choose measurements and the score in the web settings.
 - The **Resources** page shares space equally between each bottle and the RV battery. Scale battery percentage appears beside its name when available.
 - The **Security** page provides Protect privacy controls.
+- The rear RGB LED shows green when all selected cameras report privacy on, red when any camera reports privacy off or a mixed state, and blue when the status is unknown or no camera is selected. Camera status is refreshed in the background, so external changes may take time to appear.
 - A dedicated clock page shows time, date, weekday, and Wi-Fi status.
 - Sensor battery percentage or voltage is shown where reported; Ruuvi Air format 6 does not report battery information.
 
