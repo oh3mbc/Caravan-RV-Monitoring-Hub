@@ -10,7 +10,7 @@
 bool authenticateWebConfig(WebServer& webServer);
 class ProtectPrivacy {
 public:
-  static constexpr int MAX_SELECTABLE_CAMERAS = 3;
+  static constexpr int MAX_SELECTABLE_CAMERAS = 2;
   void begin();
   void registerRoutes(WebServer& webServer);
   String settingsHtml(const String& bleCandidatesHtml) const;
@@ -20,6 +20,7 @@ public:
   void observeBleAddress(const String& address);
   int controlledCameraCount() const;
   String controlledCameraId(int index) const;
+  String controlledCameraName(int index) const;
   uint32_t cameraStatusRevision() const;
   bool isBleAddressSelected(const String& address) const;
   bool getCameraStatus(int index, String& name, String& status);

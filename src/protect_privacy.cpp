@@ -1,4 +1,5 @@
 #include "protect_privacy.h"
+#include "web_response.h"
 
 #include <ArduinoJson.h>
 #include <BLEDevice.h>
@@ -572,6 +573,11 @@ String ProtectPrivacy::controlledCameraId(int index) const {
   return cameraIds_[index];
 }
 
+String ProtectPrivacy::controlledCameraName(int index) const {
+  if (index < 0 || index >= cameraCount_) return "";
+  return cameraNames_[index].isEmpty() ? cameraIds_[index] : cameraNames_[index];
+}
+
 uint32_t ProtectPrivacy::cameraStatusRevision() const {
   return cameraStatusRevision_;
 }
@@ -753,20 +759,17 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
   }
 
   String cameraLimitWarning = cameraCount_ > MAX_SELECTABLE_CAMERAS
-    ? "<p>More than three cameras are currently selected. All remain controlled "
-      "until you save a selection of at most three; only the first three appear "
-      "on the LCD.</p>"
+    ? "<p>More than two cameras are currently selected. All remain controlled "
+      "until you save a selection of at most two.</p>"
     : "";
   String html =
+    "<form class='protect-form' id='protect-form' action='/privacy' method='post'>"
+    "<section class='setup-page page-protect'>"
     "<h2>UniFi Protect privacy</h2>"
     "<p>Controller state: <strong>" +
     String(privacyActive_ ? "privacy active" : "inactive") +
     "</strong>; selected cameras: " + String(cameraCount_) + ".</p>"
     + cameraLimitWarning +
-    "<p>When any enabled presence source is detected, selected cameras enter "
-    "full-frame privacy and mute their microphones. Four consecutive misses "
-    "restore saved camera settings.</p>"
-    "<form id='protect-form' action='/privacy' method='post'>"
     "<label>Protect console host (IP or DNS name, optional :port)<br><input "
     "name='host' maxlength='120' placeholder='192.168.1.1' value='" +
     escapeHtml(host_) + "'></label><br>"
@@ -775,13 +778,20 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "<label>Protect password<br><input name='password' type='password' "
     "maxlength='120' placeholder='Leave blank to keep saved password'></label> "
     "<label><input type='checkbox' name='clear_password' value='1'> Clear saved password</label><br>"
+    "</section>"
+    "<section class='setup-page page-presence'><h2>Presence monitoring</h2>"
+    "<p>When any enabled presence source is detected, selected cameras enter "
+    "full-frame privacy and mute their microphones. Four consecutive misses "
+    "restore saved camera settings. Select cameras on the UniFi Protect page "
+    "before enabling a presence source.</p>"
     "<fieldset><legend>BLE presence</legend>"
     "<p>Select monitored devices. No BLE devices are scanned when none are selected.</p>"
     "<div id='ble-address-list' class='presence-list'>" + bleListHtml + "</div>" +
     bleCandidatesHtml + "</fieldset>"
     "<fieldset><legend>Classic Bluetooth presence</legend>"
     "<p>Selected devices are listed above. Expand nearby devices to add one; "
-    "no Classic Bluetooth scan runs without a selected address.</p>"
+    "no Classic Bluetooth scan runs without a selected address. "
+    "The scan list holds up to 32 devices.</p>"
     "<div id='classic-address-list' class='presence-list'>" + classicListHtml + "</div>"
     "<details><summary>Nearby Classic Bluetooth devices (" +
     String(newClassicCandidateCount) + ")</summary>"
@@ -794,14 +804,21 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "maxlength='600' value='" + ipAddressesCsv +
     "' placeholder='192.168.1.50, 192.168.1.51'></label>"
     "<p>Leave empty for no IP pings. Up to twelve addresses are supported.</p>"
-    "</fieldset>"
-    "<fieldset><legend>Protect cameras (select up to three)</legend>"
+    "</fieldset><button type='submit'>Save presence settings</button></section>"
+    "<section class='setup-page page-protect'>"
+    "<fieldset><legend>Protect cameras (select up to two)</legend>"
+    "<p>Selecting a third camera replaces the oldest selection.</p>"
     "<input type='hidden' name='camera_names' id='camera-names' value='{}'>"
     "<button type='button' onclick='discoverProtectCameras(this)'>"
     "Discover cameras</button>"
     "<p id='protect-camera-status'>Select or discover cameras to control.</p>"
+    "<p id='protect-camera-count' aria-live='polite'></p>"
     "<div id='protect-cameras' class='presence-list'>" + cameraListHtml + "</div>"
-    "<script>async function discoverProtectCameras(button){"
+    "<script>let cameraOrder=Array.from(document.querySelectorAll(\"#protect-cameras input[name='camera_id']:checked\"),x=>x.value);"
+    "function updateCameraCount(){document.getElementById('protect-camera-count').textContent="
+    "cameraOrder.length+' / 2 cameras selected'+(cameraOrder.length>2?' - reduce to two before saving.':'')}"
+    "updateCameraCount();"
+    "async function discoverProtectCameras(button){"
     "const box=document.getElementById('protect-cameras');"
     "const status=document.getElementById('protect-camera-status');"
     "const selected=new Set();"
@@ -821,27 +838,29 @@ String ProtectPrivacy::settingsHtml(const String& bleCandidatesHtml) const {
     "for(const c of d.cameras){found.add(c.id);"
     "appendCamera(c.id,c.name||'Unnamed camera',selected.has(c.id))}"
     "selected.forEach(id=>{if(!found.has(id))appendCamera(id,selectedNames.get(id)||'Saved camera',true)});"
-    "status.textContent=d.cameras.length+' cameras found. Select up to three.';"
+    "status.textContent=d.cameras.length+' cameras found. Select up to two.';"
     "}catch(e){status.textContent=e.message}finally{button.disabled=false}}"
     "document.getElementById('protect-form').addEventListener('submit',e=>{"
     "const names={};const box=document.getElementById('protect-cameras');"
     "const selected=box.querySelectorAll(\"input[name='camera_id']:checked\");"
-    "if(selected.length>3){e.preventDefault();"
-    "document.getElementById('protect-camera-status').textContent='Select no more than three cameras.';return}"
+    "if(selected.length>2){e.preventDefault();"
+    "document.getElementById('protect-camera-status').textContent='Select no more than two cameras.';"
+    "alert('Select at most two cameras on the UniFi Protect page before saving.');return}"
     "selected.forEach(x=>names[x.value]=x.dataset.cameraName||'');"
     "document.getElementById('camera-names').value=JSON.stringify(names)});"
     "document.getElementById('protect-cameras').addEventListener('change',e=>{"
     "const box=document.getElementById('protect-cameras');"
-    "const status=document.getElementById('protect-camera-status');"
-    "const count=box.querySelectorAll(\"input[name='camera_id']:checked\").length;"
-    "if(count>3){if(e.target.checked)e.target.checked=false;"
-    "status.textContent='Select no more than three cameras.';return}"
-    "status.textContent='Select up to three cameras to control.'});"
+    "const input=e.target;if(input.name!=='camera_id')return;"
+    "cameraOrder=cameraOrder.filter(id=>id!==input.value);"
+    "if(input.checked){cameraOrder.push(input.value);"
+    "while(cameraOrder.length>2){const oldest=cameraOrder.shift();"
+    "box.querySelectorAll(\"input[name='camera_id']\").forEach(x=>{if(x.value===oldest)x.checked=false})}}"
+    "updateCameraCount()});"
     "</script></fieldset>"
-    "<button type='submit'>Save Protect settings</button></form>"
+    "<button type='submit'>Save Protect settings</button>"
     "<p>Credentials are sent over plain HTTP on the local network and stored "
     "in device NVS. Use only on a trusted LAN; do not expose this page to the "
-    "internet.</p>";
+    "internet.</p></section></form>";
   return html;
 }
 
@@ -1154,7 +1173,7 @@ void ProtectPrivacy::handleSave() {
   }
   if (!parseList(submittedCameraIds, newCameras, MAX_SELECTABLE_CAMERAS,
                  newCameraCount, false, true)) {
-    server_->send(400, "text/plain", "Invalid camera list (maximum three)");
+    server_->send(400, "text/plain", "Invalid camera list (maximum two)");
     return;
   }
   String newCameraNames[MAX_CAMERAS];
@@ -1311,8 +1330,7 @@ void ProtectPrivacy::handleSave() {
                   "Settings are active but could not be saved to NVS");
     return;
   }
-  server_->send(200, "text/html",
-    "<p>Protect privacy settings saved.</p><p><a href='/'>Back</a></p>");
+  sendSaveResponse(*server_, "Protect privacy settings saved.");
 }
 
 void ProtectPrivacy::handleCameraScan() {

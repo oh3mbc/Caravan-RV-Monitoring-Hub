@@ -13,13 +13,20 @@
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+#include <nvs.h>
 #include <math.h>
 #include <stdlib.h>
 
 #include "config.h"
+#include "air_readings.h"
+#include "battery_voltage.h"
 #include "display_fonts.h"
+#include "lcd_layout.h"
+#include "lcd_selection.h"
 #include "privacy_indicator.h"
 #include "protect_privacy.h"
+#include "senso4s_slots.h"
+#include "web_response.h"
 
 TFT_eSPI display;
 XPT2046_Touchscreen touch(Config::TOUCHSCREEN_CS, Config::TOUCH_IRQ);
@@ -42,17 +49,20 @@ constexpr unsigned long BOOT_ADDRESS_DISPLAY_MS = 5000;
 constexpr uint32_t SHELLY_POLL_MS = 10000;
 constexpr uint32_t SHELLY_HTTP_TIMEOUT_MS = 2000;
 constexpr float DEFAULT_SHELLY_CHARGING_THRESHOLD = 13.2f;
+constexpr char SHELLY_THRESHOLD_KEY[] = "shelly_thresh";
+static_assert(sizeof(SHELLY_THRESHOLD_KEY) <= NVS_KEY_NAME_MAX_SIZE,
+              "Shelly threshold NVS key is too long");
 constexpr float MIN_SHELLY_CHARGING_THRESHOLD = 0.1f;
 constexpr float MAX_SHELLY_CHARGING_THRESHOLD = 30.0f;
 constexpr uint32_t RUUVI_DISCOVERY_SCAN_SECONDS = 5;
-constexpr int MAX_SENSO4S_DEVICES = 2;
+constexpr int MAX_SENSO4S_DEVICES = SENSO4S_SLOT_COUNT;
 constexpr int MAX_DISCOVERED_SENSO4S = 20;
 constexpr uint8_t SENSO4S_BASIC_MODEL_NIBBLE = 8;
 constexpr int MAX_SENSO4S_CANDIDATES =
   MAX_DISCOVERED_SENSO4S + MAX_SENSO4S_DEVICES;
 constexpr int MAX_DISCOVERED_BLE_DEVICES = 32;
 constexpr int MAX_PROTECT_CAMERAS = 8;
-constexpr int MAX_VISIBLE_PROTECT_CAMERAS = ProtectPrivacy::MAX_SELECTABLE_CAMERAS;
+constexpr int MAX_LCD_DEVICES = LCD_DEVICE_LIMIT;
 constexpr uint32_t PROTECT_STATUS_INTERVAL_MS = 20000;
 constexpr uint32_t PROTECT_STATUS_MAX_AGE_MS = 300000;
 constexpr size_t MAX_RUUVI_NAME_LENGTH = 7;
@@ -93,11 +103,18 @@ uint8_t monitoredAirDisplayMasks[MAX_MONITORED_RUUVI] = {};
 uint8_t monitoredRuuviFormats[MAX_MONITORED_RUUVI] = {};
 int monitoredRuuviCount = 0;
 int monitoredRuuviIndex = 0;
+String lcdEnvironmentIds[MAX_LCD_DEVICES];
+String lcdCameraIds[MAX_LCD_DEVICES];
+bool lcdEnvironmentConfigured = false;
+bool lcdCameraConfigured = false;
+int portalDisplayPage = 0;
+bool portalSinglePage = false;
 String configRuuvies[10];
 uint8_t configRuuviFormats[10] = {};
 int configRuuviCount = 0;
 String monitoredSenso4sIdentifiers[MAX_SENSO4S_DEVICES];
 String monitoredSenso4sNames[MAX_SENSO4S_DEVICES];
+uint8_t monitoredSenso4sSlots[MAX_SENSO4S_DEVICES] = {};
 int monitoredSenso4sCount = 0;
 int discoveredSenso4sCount = 0;
 BLEScan* bleScan = nullptr;
@@ -119,6 +136,7 @@ int protectStatusIndex = 0;
 int protectStatusCameraCount = -1;
 bool protectStatusWifiConnected = false;
 unsigned long nextProtectStatusUpdate = 0;
+bool protectStatusRefreshPending = false;
 String protectActionMessage;
 int pressedProtectButton = -1;
 bool touchCalibrated = false;
@@ -136,21 +154,8 @@ bool authenticateWebConfig(WebServer& webServer) {
   return false;
 }
 
-constexpr uint8_t FIELD_TEMPERATURE = 1 << 0;
-constexpr uint8_t FIELD_HUMIDITY = 1 << 1;
-constexpr uint8_t FIELD_PRESSURE = 1 << 2;
-constexpr uint8_t FIELD_PM25 = 1 << 3;
-constexpr uint8_t FIELD_CO2 = 1 << 4;
-constexpr uint8_t CORE_FIELDS = FIELD_TEMPERATURE | FIELD_HUMIDITY | FIELD_PRESSURE;
 constexpr uint8_t BTHOME_FORMAT = 7;
 constexpr uint8_t BTHOME_FIELDS = FIELD_TEMPERATURE | FIELD_HUMIDITY;
-constexpr uint8_t AIR_FIELDS = CORE_FIELDS | FIELD_PM25 | FIELD_CO2;
-constexpr uint8_t AIR_DISPLAY_SCORE = 1 << 0;
-constexpr uint8_t AIR_DISPLAY_VOC = 1 << 1;
-constexpr uint8_t AIR_DISPLAY_NOX = 1 << 2;
-constexpr uint8_t AIR_DISPLAY_ABS_HUMIDITY = 1 << 3;
-constexpr uint8_t AIR_DISPLAY_DEFAULT = AIR_DISPLAY_SCORE | AIR_DISPLAY_VOC |
-  AIR_DISPLAY_NOX | AIR_DISPLAY_ABS_HUMIDITY;
 
 struct RuuviReading {
   float temperature = 0;
@@ -265,14 +270,6 @@ static bool isKnownSenso4sAddress(const uint8_t* addressBytes,
   return forward || reversed;
 }
 
-static int heardMonitoredSenso4sCount() {
-  int count = 0;
-  for (int i = 0; i < monitoredSenso4sCount; i++) {
-    if (monitoredSenso4sReadings[i].valid) count++;
-  }
-  return count;
-}
-
 static int findMonitoredRuuvi(const String& mac) {
   for (int i = 0; i < monitoredRuuviCount; i++) {
     if (monitoredRuuvies[i] == mac) return i;
@@ -282,18 +279,18 @@ static int findMonitoredRuuvi(const String& mac) {
 
 static void buildRuuviCandidates() {
   configRuuviCount = 0;
-  for (int i = 0; i < discoveredRuuviCount && configRuuviCount < 10; i++) {
-    configRuuvies[configRuuviCount] = discoveredRuuvies[i];
-    configRuuviFormats[configRuuviCount++] = discoveredRuuviFormats[i];
-  }
   for (int i = 0; i < monitoredRuuviCount && configRuuviCount < 10; i++) {
+    configRuuvies[configRuuviCount] = monitoredRuuvies[i];
+    configRuuviFormats[configRuuviCount++] = monitoredRuuviFormats[i];
+  }
+  for (int i = 0; i < discoveredRuuviCount && configRuuviCount < 10; i++) {
     bool found = false;
     for (int j = 0; j < configRuuviCount; j++) {
-      if (configRuuvies[j] == monitoredRuuvies[i]) found = true;
+      if (configRuuvies[j] == discoveredRuuvies[i]) found = true;
     }
     if (!found) {
-      configRuuvies[configRuuviCount] = monitoredRuuvies[i];
-      configRuuviFormats[configRuuviCount++] = monitoredRuuviFormats[i];
+      configRuuvies[configRuuviCount] = discoveredRuuvies[i];
+      configRuuviFormats[configRuuviCount++] = discoveredRuuviFormats[i];
     }
   }
 }
@@ -311,37 +308,49 @@ static int findHeardInsideRuuvi() {
   return -1;
 }
 
-static bool isDefaultAirName(const String& name) {
-  return name.isEmpty() || name.equalsIgnoreCase("Ruuvi Air") ||
-    (name.length() == 5 && name.startsWith("Tag ") &&
-     name[4] >= '1' && name[4] <= '4');
+static String ruuviDisplayName(int index) {
+  if (monitoredRuuviFormats[index] == 6) return "Air quality";
+  String name = monitoredRuuviNames[index];
+  return name.isEmpty() ? "Tag " + String(index + 1) : name;
 }
 
-static String ruuviDisplayName(int index) {
-  String name = monitoredRuuviNames[index];
-  if (monitoredRuuviFormats[index] == 6) {
-    return isDefaultAirName(name) ? "" : name;
+static bool lcdEnvironmentSelected(int index) {
+  if (monitoredRuuviFormats[index] == 6) return false;
+  int earlier = 0;
+  int total = 0;
+  for (int i = 0; i < monitoredRuuviCount; i++) {
+    if (monitoredRuuviFormats[i] != 6) total++;
   }
-  return name.isEmpty() ? "Tag " + String(index + 1) : name;
+  for (int i = 0; i < index; i++) {
+    if (monitoredRuuviFormats[i] != 6) earlier++;
+  }
+  return lcdDeviceSelected(monitoredRuuvies[index], lcdEnvironmentIds,
+                           lcdEnvironmentConfigured, earlier, total);
+}
+
+static bool lcdCameraSelected(int index) {
+  return lcdDeviceSelected(protectPrivacy.controlledCameraId(index), lcdCameraIds,
+                           lcdCameraConfigured, index,
+                           protectPrivacy.controlledCameraCount());
 }
 
 static int countRegularRuuvies() {
   int count = 0;
   for (int i = 0; i < monitoredRuuviCount; i++) {
-    if (monitoredRuuviFormats[i] != 6) count++;
+    if (lcdEnvironmentSelected(i)) count++;
   }
   return count;
 }
 
 static int ruuviSensorPageCount() {
   int insideIndex = findHeardInsideRuuvi();
-  int regularPages = (countRegularRuuvies() + 2) / 3;
+  int regularPages = countRegularRuuvies() > 0 ? 1 : 0;
   return regularPages + (insideIndex >= 0 ? 1 : 0);
 }
 
 static int sensorPageCount() {
   return ruuviSensorPageCount() +
-    ((heardMonitoredSenso4sCount() > 0 || !shellyBatteryIp.isEmpty()) ? 1 : 0);
+    ((monitoredSenso4sCount > 0 || !shellyBatteryIp.isEmpty()) ? 1 : 0);
 }
 
 static bool hasControlledCameras() {
@@ -367,7 +376,7 @@ static int displayPageCount() {
 static String measurementText(uint8_t field, const RuuviReading& reading) {
   switch (field) {
     case FIELD_TEMPERATURE: return String(reading.temperature, 1) + "C";
-    case FIELD_HUMIDITY: return String(reading.humidity, 1) + "%";
+    case FIELD_HUMIDITY: return String(reading.humidity, 0) + "%";
     case FIELD_PRESSURE: return String(reading.pressure / 100) + "hPa";
     case FIELD_PM25: return String(reading.pm25, 1) + " µg/m³";
     case FIELD_CO2: return String(reading.co2) + " ppm";
@@ -377,10 +386,12 @@ static String measurementText(uint8_t field, const RuuviReading& reading) {
 
 static bool measurementAvailable(uint8_t field, const RuuviReading& reading) {
   if (!reading.valid) return false;
-  if (field == FIELD_PRESSURE) return reading.pressure != 0;
+  if (field == FIELD_TEMPERATURE) return reading.temperatureAvailable;
+  if (field == FIELD_HUMIDITY) return reading.humidityAvailable;
+  if (field == FIELD_PRESSURE) return reading.pressureAvailable && reading.pressure != 0;
   if (field == FIELD_PM25) return reading.pm25 >= 0;
   if (field == FIELD_CO2) return reading.co2 != 0xffff;
-  return field == FIELD_TEMPERATURE || field == FIELD_HUMIDITY;
+  return false;
 }
 
 static void drawRuuviRows();
@@ -453,6 +464,48 @@ static void drawDisplayText(const String& text, int x, int y, const uint8_t* fon
   display.unloadFont();
 }
 
+static int largeTextWidth(const String& text) {
+  display.loadFont(PanelMono36);
+  int width = display.textWidth(text);
+  display.unloadFont();
+  return width;
+}
+
+static String shortenedName(const String& name, int maxWidth) {
+  if (largeTextWidth(name) <= maxWidth) return name;
+  for (size_t count = name.length(); count > 0; count--) {
+    String shortened = truncateUtf8(name, count - 1) + ".";
+    if (largeTextWidth(shortened) <= maxWidth) return shortened;
+  }
+  Serial.println("LCD: name does not fit");
+  return "";
+}
+
+static String sensorBatteryText(const RuuviReading& reading) {
+  if (reading.batteryAvailable) return String(reading.batteryVoltageMv / 1000.0f, 1) + "V";
+  if (reading.batteryPercentAvailable) {
+    return String(estimateCoinCellMillivolts(reading.batteryPercent) / 1000.0f, 1) + "V";
+  }
+  return "";
+}
+
+static void drawNameAndBattery(const String& name, const String& battery, int y) {
+  int nameWidth = 224;
+  if (!battery.isEmpty()) {
+    display.loadFont(PanelMono24);
+    nameWidth -= display.textWidth(battery) + 8;
+    display.unloadFont();
+  }
+  if (!name.isEmpty()) {
+    drawDisplayText(shortenedName(name, nameWidth), 8, y,
+                    PanelMono36, TFT_WHITE, ML_DATUM);
+  }
+  if (!battery.isEmpty()) {
+    drawDisplayText(battery, 232, y, PanelMono24,
+                    display.color565(64, 144, 255), MR_DATUM);
+  }
+}
+
 static void drawTimeValue() {
   struct tm now;
   String currentTime;
@@ -465,47 +518,41 @@ static void drawTimeValue() {
   }
   if (currentTime == renderedTime) return;
   renderedTime = currentTime;
-  display.fillRect(0, 34, 240, 96, TFT_BLACK);
-  drawDisplayText(currentTime, 120, 76, ClockMono72, TFT_WHITE, MC_DATUM);
+  display.fillRect(0, 0, 240, 94, TFT_BLACK);
+  drawDisplayText(currentTime, 120, 52, ClockMono72, TFT_WHITE, MC_DATUM);
 }
 
-static void drawDateValue() {
+static void drawClockDetails() {
   struct tm now;
   String currentDate;
-  if (getLocalTime(&now)) {
-    char text[16];
-    strftime(text, sizeof(text), "%d.%m.%Y", &now);
-    currentDate = text;
-  } else {
-    currentDate = "No time";
-  }
-  if (currentDate == renderedDate) return;
-  renderedDate = currentDate;
-  drawDisplayText(currentDate, 120, 160, PanelMono36, TFT_WHITE, MC_DATUM);
-}
-
-static void drawClockBottom() {
-  struct tm now;
   String currentWeekday;
   if (getLocalTime(&now)) {
-    char text[16];
-    strftime(text, sizeof(text), "%A", &now);
-    currentWeekday = text;
+    char date[16];
+    char weekday[16];
+    strftime(date, sizeof(date), "%d.%m.%Y", &now);
+    strftime(weekday, sizeof(weekday), "%A", &now);
+    currentDate = date;
+    currentWeekday = weekday;
   } else {
+    currentDate = "No time";
     currentWeekday = "No weekday";
   }
 
   String currentStatus = WiFi.status() == WL_CONNECTED ? "" : "WiFi offline";
-  if (currentWeekday == renderedWeekday && currentStatus == renderedWifiStatus) return;
+  if (currentDate == renderedDate && currentWeekday == renderedWeekday &&
+      currentStatus == renderedWifiStatus) return;
 
-  display.fillRect(0, 213, 240, 107, TFT_BLACK);
+  display.fillRect(0, 94, 240, 226, TFT_BLACK);
+  renderedDate = currentDate;
   renderedWeekday = currentWeekday;
   renderedWifiStatus = currentStatus;
-  drawDisplayText(currentWeekday, 120, currentStatus.isEmpty() ? 266 : 240,
-                  currentStatus.isEmpty() ? PanelMono36 : PanelMono24,
-                  TFT_WHITE, MC_DATUM);
+  drawDisplayText(currentDate, 120, currentStatus.isEmpty() ? 179 : 120,
+                  PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText(currentWeekday, 120, currentStatus.isEmpty() ? 282 : 174,
+                  PanelMono36, TFT_WHITE, MC_DATUM);
   if (!currentStatus.isEmpty()) {
-    drawDisplayText(currentStatus, 120, 292, PanelMono24, TFT_GREEN, MC_DATUM);
+    drawDisplayText("WiFi", 120, 238, PanelMono36, TFT_GREEN, MC_DATUM);
+    drawDisplayText("offline", 120, 297, PanelMono36, TFT_GREEN, MC_DATUM);
   }
 }
 
@@ -515,87 +562,48 @@ static void drawClockPage() {
   renderedDate = "";
   renderedWeekday = "";
   renderedWifiStatus = "";
-  drawDisplayText("CLOCK", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
   drawTimeValue();
-  drawDateValue();
-  drawClockBottom();
+  drawClockDetails();
 }
 
-static void drawBatteryIndicator(const String& value, int y) {
-  if (value.isEmpty()) return;
-  drawDisplayText(value, 224, y, PanelMono16,
-                  display.color565(64, 144, 255), MR_DATUM);
-}
-
-static void drawSensorBattery(const RuuviReading& reading, int y) {
-  if (reading.batteryPercentAvailable) {
-    drawBatteryIndicator(String(reading.batteryPercent) + "%", y);
-  } else if (reading.batteryAvailable) {
-    drawBatteryIndicator(String(reading.batteryVoltageMv / 1000.0f, 2) + "V", y);
-  }
-}
-
-static void drawSensorSegment(int index, int topY, int bottomY) {
+static void drawSensorSegment(int index, int topY) {
   const RuuviReading& reading = ruuviReadings[index];
   uint8_t mask = monitoredRuuviMasks[index];
-  uint8_t fields[] = {
-    FIELD_TEMPERATURE, FIELD_HUMIDITY, FIELD_PRESSURE, FIELD_PM25, FIELD_CO2
-  };
-  uint8_t visibleFields[5];
-  int fieldCount = 0;
-  for (uint8_t field : fields) {
-    if ((mask & field) && measurementAvailable(field, reading)) {
-      visibleFields[fieldCount++] = field;
+  bool showTemp = (mask & FIELD_TEMPERATURE) != 0;
+  bool showHumidity = (mask & FIELD_HUMIDITY) != 0;
+  bool showPressure = (mask & FIELD_PRESSURE) != 0;
+  int y = topY + 22;
+  drawNameAndBattery(ruuviDisplayName(index), sensorBatteryText(reading), y);
+  y += 45;
+  if (showTemp || showHumidity) {
+    const uint8_t fields[] = { FIELD_TEMPERATURE, FIELD_HUMIDITY };
+    for (uint8_t field : fields) {
+      if (!(mask & field)) continue;
+      bool available = measurementAvailable(field, reading);
+      String value = available ? measurementText(field, reading) : "--";
+      int maxWidth = showTemp && showHumidity ? 112 : 224;
+      if (available && field == FIELD_TEMPERATURE && largeTextWidth(value) > maxWidth) {
+        value = String(reading.temperature, 0) + "C";
+      }
+      if (largeTextWidth(value) > maxWidth) {
+        Serial.println("LCD: environment measurement does not fit");
+        value = "--";
+      }
+      bool paired = showTemp && showHumidity;
+      int x = paired ? (field == FIELD_TEMPERATURE ? 4 : 236) : 120;
+      uint8_t datum = paired
+        ? (field == FIELD_TEMPERATURE ? ML_DATUM : MR_DATUM) : MC_DATUM;
+      drawDisplayText(value, x, y, PanelMono36,
+                      field == FIELD_TEMPERATURE ? TFT_GREEN : TFT_YELLOW, datum);
     }
+    y += 45;
   }
-
-  display.loadFont(PanelMono20);
-  int nameHeight = display.fontHeight();
-  display.unloadFont();
-  int nameY = topY + nameHeight / 2;
-  drawDisplayText(ruuviDisplayName(index), 12, nameY,
-                  PanelMono20, TFT_WHITE, ML_DATUM);
-  drawSensorBattery(reading, nameY);
-  int valuesTop = topY + nameHeight;
-  int valuesHeight = bottomY - valuesTop;
-  if (fieldCount == 0) {
-    drawDisplayText("WAIT", 120, valuesTop + valuesHeight / 2,
-                    PanelMono20, TFT_YELLOW, MC_DATUM);
-    return;
-  }
-
-  const uint8_t* fonts[] = {PanelMono36, PanelMono24, PanelMono20, PanelMono16};
-  const uint8_t* valueFont = PanelMono16;
-  int valueHeight = 0;
-  for (const uint8_t* font : fonts) {
-    display.loadFont(font);
-    int height = display.fontHeight();
-    bool fits = height * fieldCount <= valuesHeight;
-    for (int i = 0; fits && i < fieldCount; i++) {
-      fits = display.textWidth(measurementText(visibleFields[i], reading)) <= 224;
-    }
-    display.unloadFont();
-    if (fits) {
-      valueFont = font;
-      valueHeight = height;
-      break;
-    }
-  }
-  if (valueHeight == 0) {
-    Serial.println("Environment readings do not fit in their display area");
-    display.loadFont(valueFont);
-    valueHeight = display.fontHeight();
-    display.unloadFont();
-  }
-
-  int firstY = valuesTop + (valuesHeight - valueHeight * fieldCount) / 2 +
-    valueHeight / 2;
-  for (int i = 0; i < fieldCount; i++) {
-    uint8_t field = visibleFields[i];
-    String value = measurementText(field, reading);
-    int y = firstY + i * valueHeight;
-    drawDisplayText(value, 120, y, valueFont,
-                    field == FIELD_TEMPERATURE ? TFT_GREEN : TFT_YELLOW, MC_DATUM);
+  if (showPressure) {
+    String value = measurementAvailable(FIELD_PRESSURE, reading)
+      ? measurementText(FIELD_PRESSURE, reading) : "--";
+    drawDisplayText(value, 120, y, PanelMono36, TFT_YELLOW, MC_DATUM);
+  } else if (!showTemp && !showHumidity) {
+    drawDisplayText("WAIT", 120, y, PanelMono36, TFT_YELLOW, MC_DATUM);
   }
 }
 
@@ -628,7 +636,8 @@ static uint16_t indoorAirQualityColor(int score) {
 }
 
 static float absoluteHumidity(const RuuviReading& reading) {
-  if (reading.temperature <= -100 || reading.temperature > 100 ||
+  if (!reading.temperatureAvailable || !reading.humidityAvailable ||
+      reading.temperature <= -100 || reading.temperature > 100 ||
       reading.humidity < 0 || reading.humidity > 100) return -1;
   float saturationPressure = 6.112f * expf(
     (17.67f * reading.temperature) / (reading.temperature + 243.5f));
@@ -636,272 +645,242 @@ static float absoluteHumidity(const RuuviReading& reading) {
     (273.15f + reading.temperature);
 }
 
-static void drawAirReadingRow(int row, int firstY, int rowHeight,
-                              const String& value,
-                              uint16_t valueColor, const uint8_t* valueFont) {
-  int y = firstY + row * rowHeight;
-  drawDisplayText(value, 120, y, valueFont, valueColor, MC_DATUM);
-}
-
-static void drawAirQualityScore(int score) {
-  uint16_t scoreColor = score >= 0
-    ? indoorAirQualityColor(score)
-    : TFT_YELLOW;
-
-  String scoreText = score >= 0 ? String(score) : "N/A";
-  drawDisplayText(scoreText, 120, 72,
-                  PanelMono36, scoreColor, MC_DATUM);
-}
-
 static void drawInsidePanel(int airIndex) {
   const RuuviReading& reading = ruuviReadings[airIndex];
-  uint8_t airDisplayMask = monitoredAirDisplayMasks[airIndex];
-  bool showScore = (airDisplayMask & AIR_DISPLAY_SCORE) != 0;
-  String name = ruuviDisplayName(airIndex);
-  drawDisplayText("AIR QUALITY", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
-  if (!name.isEmpty()) {
-    drawDisplayText(name, 12, 42, PanelMono16,
-                    display.color565(90, 205, 190), ML_DATUM);
+  if (airReadingCount(monitoredRuuviMasks[airIndex],
+                      monitoredAirDisplayMasks[airIndex]) > AIR_READING_LIMIT) {
+    Serial.println("LCD: too many air quality readings");
+    return;
   }
-  drawSensorBattery(reading, 42);
-  float absHumidity = absoluteHumidity(reading);
-  String absoluteHumidityText = absHumidity >= 0
-    ? String(absHumidity, 0) + " g/m³"
-    : "--";
+  String battery = sensorBatteryText(reading);
   const uint8_t fields[] = {
     FIELD_CO2, FIELD_PM25, FIELD_TEMPERATURE, FIELD_HUMIDITY, FIELD_PRESSURE
   };
-  String values[8];
-  uint16_t colors[8];
+  String values[7];
+  uint16_t colors[7];
   int rowCount = 0;
+  int score = indoorAirQualityScore(reading);
+  values[rowCount] = score >= 0 ? String(score) : "N/A";
+  colors[rowCount++] = score >= 0 ? indoorAirQualityColor(score) : TFT_YELLOW;
   for (uint8_t field : fields) {
     if (!(monitoredRuuviMasks[airIndex] & field)) continue;
-    String value = "--";
-    if (field == FIELD_TEMPERATURE) {
-      value = String(reading.temperature, 1) + " °C";
-    } else if (field == FIELD_HUMIDITY) {
-      value = String(reading.humidity, 0) + "%";
-    } else if (field == FIELD_PRESSURE && reading.pressure != 0) {
-      value = String(reading.pressure / 100) + " hPa";
-    } else if (field == FIELD_PM25 && reading.pm25 >= 0) {
-      value = String(reading.pm25, 1) + " µg/m³";
-    } else if (field == FIELD_CO2 && reading.co2 != 0xffff) {
-      value = String(reading.co2) + " ppm";
+    bool available = measurementAvailable(field, reading);
+    String value = available ? measurementText(field, reading) : "--";
+    if (available && largeTextWidth(value) > 224 && field == FIELD_PM25) {
+      value = String(reading.pm25, 0) + " µg/m³";
+    }
+    if (available && largeTextWidth(value) > 224 && field == FIELD_PM25) {
+      value = "PM " + String(reading.pm25, 0);
+    }
+    if (rowCount >= 7 || largeTextWidth(value) > 224) {
+      Serial.println("LCD: air quality reading does not fit");
+      return;
     }
     values[rowCount] = value;
     colors[rowCount++] = field == FIELD_TEMPERATURE ? TFT_GREEN : TFT_YELLOW;
   }
-  if (airDisplayMask & AIR_DISPLAY_VOC) {
+  uint8_t airMask = monitoredAirDisplayMasks[airIndex];
+  if (airMask & AIR_DISPLAY_VOC) {
     values[rowCount] = reading.vocIndex != 0xffff
-      ? String(reading.vocIndex)
-      : "--";
-    colors[rowCount++] = TFT_WHITE;
+      ? "VOC " + String(reading.vocIndex) : "VOC --";
+    colors[rowCount++] = TFT_YELLOW;
   }
-  if (airDisplayMask & AIR_DISPLAY_NOX) {
+  if (airMask & AIR_DISPLAY_NOX) {
     values[rowCount] = reading.noxIndex != 0xffff
-      ? String(reading.noxIndex)
-      : "--";
-    colors[rowCount++] = TFT_WHITE;
+      ? "NOx " + String(reading.noxIndex) : "NOx --";
+    colors[rowCount++] = TFT_YELLOW;
   }
-  if (airDisplayMask & AIR_DISPLAY_ABS_HUMIDITY) {
-    values[rowCount] = absoluteHumidityText;
-    colors[rowCount++] = TFT_WHITE;
+  if (airMask & AIR_DISPLAY_ABS_HUMIDITY) {
+    float humidity = absoluteHumidity(reading);
+    String value = humidity >= 0 ? String(humidity, 0) + " g/m³" : "--";
+    if (largeTextWidth(value) > 224) value = "AH " + String(humidity, 0);
+    values[rowCount] = value;
+    colors[rowCount++] = TFT_YELLOW;
   }
-
-  int firstListY = showScore ? 112 : 80;
-  int lastListY = 300;
-  int firstY = rowCount > 1 ? firstListY : (firstListY + lastListY) / 2;
-  int rowHeight = rowCount > 1
-    ? (lastListY - firstListY) / (rowCount - 1) : 36;
-  if (rowHeight > 36) rowHeight = 36;
-  const uint8_t* fonts[] = {PanelMono36, PanelMono24, PanelMono20, PanelMono16};
-  const int fontHeights[] = {36, 24, 20, 16};
-  const uint8_t* valueFont = PanelMono16;
-  for (int i = 0; i < 4; i++) {
-    if (rowCount > 1 && fontHeights[i] > rowHeight) continue;
-    display.loadFont(fonts[i]);
-    bool fits = true;
-    for (int row = 0; row < rowCount; row++) {
-      if (display.textWidth(values[row]) > 224) {
-        fits = false;
-        break;
-      }
-    }
-    display.unloadFont();
-    if (fits) {
-      valueFont = fonts[i];
-      break;
-    }
+  bool showBattery = !battery.isEmpty();
+  if (rowCount + (showBattery ? 1 : 0) + 1 > 7) {
+    Serial.println("LCD: air quality rows do not fit");
+    return;
   }
-  if (showScore) drawAirQualityScore(indoorAirQualityScore(reading));
-  for (int row = 0; row < rowCount; row++) {
-    drawAirReadingRow(row, firstY, rowHeight, values[row], colors[row], valueFont);
+  display.loadFont(ClockMono72);
+  int largeScoreHeight = display.fontHeight();
+  display.unloadFont();
+  int scoreHeight = lcdAirScoreHeight(score >= 0, rowCount,
+                                      showBattery, largeScoreHeight);
+  int top = 0;
+  drawDisplayText("Air quality", 120, top + 22, PanelMono36, TFT_WHITE, MC_DATUM);
+  top += 45;
+  if (showBattery) {
+    drawNameAndBattery("", battery, top + 22);
+    top += 45;
   }
-}
-
-static const uint8_t* resourceValueFont(const String& text, int maxHeight) {
-  const uint8_t* fonts[] = {PanelMono36, PanelMono24, PanelMono20, PanelMono16};
-  for (const uint8_t* font : fonts) {
-    display.loadFont(font);
-    bool fits = display.fontHeight() <= maxHeight &&
-      display.textWidth(text) <= 224;
-    display.unloadFont();
-    if (fits) return font;
+  const uint8_t* scoreFont = score >= 0 && scoreHeight == largeScoreHeight
+    ? ClockMono72 : PanelMono36;
+  drawDisplayText(values[0], 120, top + scoreHeight / 2,
+                  scoreFont, colors[0], MC_DATUM);
+  top += scoreHeight;
+  for (int row = 1; row < rowCount; row++) {
+    drawDisplayText(values[row], 120, top + 22, PanelMono36, colors[row], MC_DATUM);
+    top += 45;
   }
-  Serial.println("Resources reading does not fit in its display area");
-  return PanelMono16;
 }
 
 static void drawSenso4sPage() {
-  drawDisplayText("RESOURCES", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
-  display.loadFont(PanelMono24);
-  int titleHeight = display.fontHeight();
-  display.unloadFont();
-  constexpr int resourcesTop = 34;
-  int availableHeight = 320 - resourcesTop;
-  int scaleHeight = availableHeight / (monitoredSenso4sCount + 1);
+  bool hasScaleBattery = false;
   for (int i = 0; i < monitoredSenso4sCount; i++) {
-    const Senso4sReading& reading = monitoredSenso4sReadings[i];
-    String level = reading.valid && reading.gasLevelPercent >= 0
-      ? String(reading.gasLevelPercent) + "%"
-      : "--";
-    int scaleTop = resourcesTop + i * scaleHeight;
-    int nameY = scaleTop + titleHeight / 2;
-    drawDisplayText(monitoredSenso4sNames[i], 12, nameY,
-                    PanelMono24, TFT_WHITE, ML_DATUM);
-    if (reading.valid && reading.batteryAvailable) {
-      drawBatteryIndicator(String(reading.batteryPercent) + "%", nameY);
-    }
-    int valueAreaHeight = scaleHeight - titleHeight;
-    drawDisplayText(level, 120, scaleTop + titleHeight + valueAreaHeight / 2,
-                    resourceValueFont(level, valueAreaHeight),
-                    reading.valid && reading.gasLevelPercent >= 0
-                      ? TFT_GREEN : TFT_LIGHTGREY,
-                    MC_DATUM);
+    hasScaleBattery |= monitoredSenso4sReadings[i].valid &&
+      monitoredSenso4sReadings[i].batteryAvailable;
   }
-
-  int batteryTop = resourcesTop + monitoredSenso4sCount * scaleHeight;
-  drawDisplayText("RV BATTERY", 120, batteryTop + titleHeight / 2,
-                  PanelMono24, TFT_WHITE, MC_DATUM);
-  int batteryValuesTop = batteryTop + titleHeight;
-  int batteryValueHeight = (320 - batteryValuesTop) / 2;
-  String voltage = shellyBatteryReading.valid
-    ? String(shellyBatteryReading.voltage, 2) + "V"
-    : "--";
-  drawDisplayText(voltage, 120, batteryValuesTop + batteryValueHeight / 2,
-                  resourceValueFont(voltage, batteryValueHeight),
-                  shellyBatteryReading.valid ? TFT_GREEN : TFT_LIGHTGREY,
-                  MC_DATUM);
   bool charging = shellyBatteryReading.valid &&
     shellyBatteryReading.voltage >= shellyChargingThreshold;
-  String chargingStatus = !shellyBatteryReading.valid ? "Battery --"
-    : charging ? "Charging" : "Not charging";
-  uint16_t chargingColor = !shellyBatteryReading.valid
-    ? TFT_LIGHTGREY
-    : charging ? TFT_GREEN : TFT_RED;
-  drawDisplayText(chargingStatus, 120,
-                  batteryValuesTop + batteryValueHeight + batteryValueHeight / 2,
-                  resourceValueFont(chargingStatus, batteryValueHeight),
-                  chargingColor, MC_DATUM);
+  int y = 22;
+  if (monitoredSenso4sCount) {
+    drawDisplayText("Gas L", 4, y, PanelMono36, TFT_WHITE, ML_DATUM);
+    drawDisplayText("Gas R", 236, y, PanelMono36, TFT_WHITE, MR_DATUM);
+    y += 45;
+    for (int slot = 0; slot < SENSO4S_SLOT_COUNT; slot++) {
+      int index = findSenso4sSlot(monitoredSenso4sSlots, monitoredSenso4sCount, slot);
+      bool available = index >= 0 && monitoredSenso4sReadings[index].valid &&
+        monitoredSenso4sReadings[index].gasLevelPercent >= 0;
+      String level = available
+        ? String(monitoredSenso4sReadings[index].gasLevelPercent) + "%" : "--";
+      drawDisplayText(level, slot == 0 ? 4 : 236, y, PanelMono36,
+                      available ? TFT_GREEN : TFT_LIGHTGREY,
+                      slot == 0 ? ML_DATUM : MR_DATUM);
+    }
+    y += 45;
+    if (hasScaleBattery) {
+      for (int slot = 0; slot < SENSO4S_SLOT_COUNT; slot++) {
+        int index = findSenso4sSlot(monitoredSenso4sSlots, monitoredSenso4sCount, slot);
+        bool available = index >= 0 && monitoredSenso4sReadings[index].valid &&
+          monitoredSenso4sReadings[index].batteryAvailable;
+        String battery = available
+          ? String(estimateScaleBatteryMillivolts(
+              monitoredSenso4sReadings[index].batteryPercent) / 1000.0f, 1) + "V"
+          : "--";
+        drawDisplayText(battery, slot == 0 ? 4 : 236, y,
+                        PanelMono24, display.color565(64, 144, 255),
+                        slot == 0 ? ML_DATUM : MR_DATUM);
+      }
+      y += 45;
+    }
+  }
+  String voltage = shellyBatteryReading.valid
+    ? String(shellyBatteryReading.voltage, 1) + "V"
+    : "--";
+  if (largeTextWidth(voltage) > 224) {
+    Serial.println("LCD: RV battery voltage does not fit");
+    voltage = "OVERRANGE";
+  }
+  int statusRows = !shellyBatteryReading.valid ? 0 : charging ? 1 : 2;
+  int batteryRows = 2 + statusRows;
+  y = 320 - batteryRows * 45 + 22;
+  drawDisplayText("RV Battery", 120, y, PanelMono36, TFT_WHITE, MC_DATUM);
+  y += 45;
+  drawDisplayText(voltage, 120, y, PanelMono36,
+                  shellyBatteryReading.valid ? TFT_GREEN : TFT_LIGHTGREY,
+                  MC_DATUM);
+  if (!shellyBatteryReading.valid) return;
+  y += 45;
+  String chargingStatus = charging ? "Charging" : "Not";
+  uint16_t chargingColor = charging ? TFT_GREEN : TFT_RED;
+  drawDisplayText(chargingStatus, 120, y, PanelMono36, chargingColor, MC_DATUM);
+  if (shellyBatteryReading.valid && !charging) {
+    drawDisplayText("charging", 120, y + 45, PanelMono36, chargingColor, MC_DATUM);
+  }
 }
 
 static void drawProtectPage() {
   display.fillScreen(TFT_BLACK);
-  drawDisplayText("SECURITY", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
-  drawDisplayText(protectPrivacy.controlModeLabel(), 120, 43,
-                  PanelMono16, TFT_YELLOW, MC_DATUM);
-
   int cameraCount = protectPrivacy.controlledCameraCount();
   if (cameraCount > MAX_PROTECT_CAMERAS) cameraCount = MAX_PROTECT_CAMERAS;
-  if (cameraCount == 0) {
-    drawDisplayText("No cameras selected", 120, 105,
-                    PanelMono16, TFT_LIGHTGREY, MC_DATUM);
+  int visibleCount = 0;
+  for (int i = 0; i < cameraCount; i++) {
+    if (lcdCameraSelected(i)) visibleCount++;
   }
-  int visibleCount = cameraCount;
-  if (visibleCount > MAX_VISIBLE_PROTECT_CAMERAS) {
-    visibleCount = MAX_VISIBLE_PROTECT_CAMERAS;
-    drawDisplayText(String(visibleCount) + "/" + String(cameraCount),
-                    228, 18, PanelMono16, TFT_YELLOW, MR_DATUM);
-  }
-  for (int row = 0; row < visibleCount; row++) {
-    int i = row;
+  String mode = protectPrivacy.controlModeLabel();
+  bool onSelected = mode == "FORCED ON";
+  bool offSelected = mode == "FORCED OFF";
+  bool autoSelected = mode == "AUTOMATIC";
+  int row = 0;
+  for (int i = 0; i < cameraCount; i++) {
+    if (!lcdCameraSelected(i)) continue;
     String name = protectCameraNames[i].isEmpty()
-      ? protectPrivacy.controlledCameraId(i)
+      ? protectPrivacy.controlledCameraName(i)
       : protectCameraNames[i];
     if (name.isEmpty()) name = "Camera";
-    size_t maxNameCharacters = 17;
-    String displayName = truncateUtf8(name, maxNameCharacters);
-    display.loadFont(PanelMono20);
-    while (maxNameCharacters > 0 && display.textWidth(displayName) > 224) {
-      displayName = truncateUtf8(name, --maxNameCharacters);
-    }
-    display.unloadFont();
 
-    String state = "WAITING";
+    String state = "WAIT";
     uint16_t stateColor = TFT_YELLOW;
     if (protectCameraStatuses[i].startsWith("Privacy on")) {
-      state = "PRIVACY ON";
+      state = "PRIV ON";
       stateColor = display.color565(80, 220, 110);
     } else if (protectCameraStatuses[i].startsWith("Privacy off")) {
-      state = "PRIVACY OFF";
+      state = "PRIV OFF";
       stateColor = display.color565(64, 144, 255);
     } else if (protectCameraStatuses[i].startsWith("Status retrying")) {
-      state = "RETRYING";
+      state = "RETRY";
       stateColor = TFT_YELLOW;
     } else if (protectCameraStatuses[i].startsWith("Mixed state")) {
-      state = "MIXED STATE";
+      state = "MIXED";
       stateColor = TFT_ORANGE;
     } else if (protectCameraStatuses[i].startsWith("Status unavailable") ||
                protectCameraStatuses[i].startsWith("Status incomplete")) {
-      state = "UNAVAILABLE";
+      state = "NO DATA";
       stateColor = TFT_RED;
     }
 
-    int rowY = 70 + row * 54;
-    drawDisplayText(displayName, 8, rowY, PanelMono20, TFT_WHITE, ML_DATUM);
-    drawDisplayText(state, 120, rowY + 26,
-                    PanelMono24, stateColor, MC_DATUM);
+    int rowY = 22 + row * 90;
+    drawDisplayText(shortenedName(name, 224), 8, rowY,
+                    PanelMono36, TFT_WHITE, ML_DATUM);
+    drawDisplayText(state, 120, rowY + 45, PanelMono36, stateColor, MC_DATUM);
+    row++;
+  }
+  if (visibleCount == 0) {
+    drawDisplayText("NO LCD", 120, 22, PanelMono36, TFT_LIGHTGREY, MC_DATUM);
+    drawDisplayText("CAMERAS", 120, 67, PanelMono36, TFT_LIGHTGREY, MC_DATUM);
   }
 
   if (!protectActionMessage.isEmpty()) {
-    drawDisplayText(truncateUtf8(protectActionMessage, 29), 120, 229,
-                    PanelMono16, TFT_YELLOW, MC_DATUM);
+    drawDisplayText(protectActionMessage, 120, 247,
+                    PanelMono36, TFT_YELLOW, MC_DATUM);
   }
 
-  uint16_t onColor = !touchCalibrated ? TFT_DARKGREY
-    : display.color565(pressedProtectButton == 0 ? 230 : 150,
-                       pressedProtectButton == 0 ? 75 : 45,
-                       pressedProtectButton == 0 ? 75 : 45);
-  uint16_t offColor = !touchCalibrated ? TFT_DARKGREY
-    : display.color565(pressedProtectButton == 1 ? 35 : 20,
-                       pressedProtectButton == 1 ? 185 : 115,
-                       pressedProtectButton == 1 ? 120 : 80);
-  uint16_t autoColor = !touchCalibrated ? TFT_DARKGREY
-    : display.color565(pressedProtectButton == 2 ? 80 : 45,
-                       pressedProtectButton == 2 ? 125 : 75,
-                       pressedProtectButton == 2 ? 210 : 135);
-  display.fillRoundRect(4, 240, 74, 40, 6, onColor);
-  display.fillRoundRect(83, 240, 74, 40, 6, offColor);
-  display.fillRoundRect(162, 240, 74, 40, 6, autoColor);
+  uint16_t onColor = !touchCalibrated ? (onSelected ? TFT_LIGHTGREY : TFT_DARKGREY)
+    : display.color565(onSelected ? 35 : 20,
+                       onSelected ? 185 : 115,
+                       onSelected ? 120 : 80);
+  uint16_t offColor = !touchCalibrated ? (offSelected ? TFT_LIGHTGREY : TFT_DARKGREY)
+    : display.color565(offSelected ? 230 : 150,
+                       offSelected ? 75 : 45,
+                       offSelected ? 75 : 45);
+  uint16_t autoColor = !touchCalibrated ? (autoSelected ? TFT_LIGHTGREY : TFT_DARKGREY)
+    : display.color565(autoSelected ? 80 : 45,
+                       autoSelected ? 125 : 75,
+                       autoSelected ? 210 : 135);
+  const int buttonX[] = {4, 68, 140};
+  const int buttonWidth[] = {60, 68, 96};
+  display.fillRoundRect(buttonX[0], 270, buttonWidth[0], 45, 6, onColor);
+  display.fillRoundRect(buttonX[1], 270, buttonWidth[1], 45, 6, offColor);
+  display.fillRoundRect(buttonX[2], 270, buttonWidth[2], 45, 6, autoColor);
   if (pressedProtectButton >= 0) {
-    int buttonX = pressedProtectButton * 79 + 4;
-    display.drawRoundRect(buttonX, 240, 74, 40, 6, TFT_WHITE);
+    display.drawRoundRect(buttonX[pressedProtectButton], 270,
+                          buttonWidth[pressedProtectButton], 45, 6, TFT_WHITE);
   }
-  drawDisplayText("PRIV ON", 41, 260, PanelMono16, TFT_WHITE, MC_DATUM);
-  drawDisplayText("PRIV OFF", 120, 260, PanelMono16, TFT_WHITE, MC_DATUM);
-  drawDisplayText("AUTO", 199, 260, PanelMono16, TFT_WHITE, MC_DATUM);
+  drawDisplayText("ON", 34, 292, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText("OFF", 102, 292, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText("AUTO", 188, 292, PanelMono36, TFT_WHITE, MC_DATUM);
 }
 
 static void drawTouchCalibrationPage() {
   display.fillScreen(TFT_BLACK);
-  drawDisplayText("TOUCH SETUP", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
-  drawDisplayText("Touch the target", 120, 48,
-                  PanelMono16, TFT_LIGHTGREY, MC_DATUM);
-  drawDisplayText(String(touchCalibrationStep + 1) + " / 4",
-                  120, 72, PanelMono16, TFT_YELLOW, MC_DATUM);
+  drawDisplayText("TOUCH", 120, 22, PanelMono36, TFT_LIGHTGREY, MC_DATUM);
+  drawDisplayText("TARGET", 120, 67, PanelMono36, TFT_LIGHTGREY, MC_DATUM);
+  drawDisplayText(String(touchCalibrationStep + 1) + "/4",
+                  120, 112, PanelMono36, TFT_YELLOW, MC_DATUM);
   if (!touchCalibrationMessage.isEmpty()) {
-    drawDisplayText(truncateUtf8(touchCalibrationMessage, 28), 120, 105,
-                    PanelMono16, TFT_RED, MC_DATUM);
+    drawDisplayText(touchCalibrationMessage, 120, 157,
+                    PanelMono36, TFT_RED, MC_DATUM);
   }
 
   static const int targetX[] = {20, 220, 20, 220};
@@ -913,52 +892,102 @@ static void drawTouchCalibrationPage() {
   display.drawFastVLine(x, y - 15, 31, TFT_CYAN);
 }
 
-static int drawPortalCredential(const char* label, const String& value, int y) {
-  const size_t maxCharactersPerLine = 24;
-  String prefix = String(label) + ": ";
-  size_t offset = 0;
-  bool firstLine = true;
-  do {
-    String linePrefix = firstLine ? prefix : "  ";
-    size_t available = maxCharactersPerLine - linePrefix.length();
-    String part = truncateUtf8(value.substring(offset), available);
-    drawDisplayText(linePrefix + part, 120, y, PanelMono16, TFT_WHITE, MC_DATUM);
-    offset += part.length();
-    y += 18;
-    firstLine = false;
-  } while (offset < value.length());
-  return y;
+static String portalLine(const String& remaining) {
+  for (size_t count = remaining.length(); count > 0; count--) {
+    String part = truncateUtf8(remaining, count);
+    if (largeTextWidth(part) <= 224) return part;
+  }
+  Serial.println("LCD: setup credential cannot be displayed");
+  return "";
+}
+
+static const char* const portalLabels[] = {
+  "AP SSID", "AP PASS", "ADDRESS", "WEB USER", "WEB PASS"
+};
+
+static int renderPortalPages(bool draw, const String (&values)[5]) {
+  int page = 0;
+  for (int item = 0; item < 5; item++) {
+    String remaining = values[item];
+    int line = 0;
+    do {
+      if (line == 0 && draw && page == portalDisplayPage) {
+        drawDisplayText(portalLabels[item], 120, 22, PanelMono36, TFT_YELLOW, MC_DATUM);
+      }
+      String part = portalLine(remaining);
+      if (part.isEmpty() && !remaining.isEmpty()) return page + 1;
+      if (draw && page == portalDisplayPage) {
+        drawDisplayText(part, 120, 67 + line * 45, PanelMono36, TFT_WHITE, MC_DATUM);
+      }
+      remaining = remaining.substring(part.length());
+      line++;
+      if (line == 6 && !remaining.isEmpty()) {
+        page++;
+        line = 0;
+      }
+    } while (!remaining.isEmpty());
+    page++;
+  }
+  return page;
+}
+
+static bool drawCompactPortalPage(const String (&values)[5]) {
+  bool useSmallFont[5] = {};
+  display.loadFont(PanelMono24);
+  for (int i = 0; i < 5; i++) {
+    useSmallFont[i] = display.textWidth(values[i]) > 224;
+  }
+  display.unloadFont();
+  display.loadFont(PanelMono16);
+  bool fits = true;
+  for (int i = 0; i < 5; i++) {
+    if (useSmallFont[i] && display.textWidth(values[i]) > 224) fits = false;
+  }
+  display.unloadFont();
+  if (!fits) {
+    Serial.println("LCD: setup credentials need multiple pages");
+    return false;
+  }
+
+  display.fillScreen(TFT_BLACK);
+  for (int i = 0; i < 5; i++) {
+    drawDisplayText(portalLabels[i], 120, 11 + i * 64,
+                    PanelMono16, TFT_YELLOW, MC_DATUM);
+    drawDisplayText(values[i], 120, 39 + i * 64,
+                    useSmallFont[i] ? PanelMono16 : PanelMono24,
+                    TFT_WHITE, MC_DATUM);
+  }
+  return true;
 }
 
 static void drawSetupPortalPage() {
-  display.fillScreen(TFT_BLACK);
-  drawDisplayText("WIFI SETUP", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
-  drawDisplayText("Access point active", 120, 45,
-                  PanelMono16, TFT_GREEN, MC_DATUM);
-  drawDisplayText("SSID: " + String(Config::AP_SSID), 120, 76,
-                  PanelMono16, TFT_WHITE, MC_DATUM);
-  drawDisplayText("AP pass: " + String(Config::AP_PASSWORD), 120, 98,
-                  PanelMono16, TFT_WHITE, MC_DATUM);
-  drawDisplayText("http://192.168.4.1", 120, 122,
-                  PanelMono16, TFT_CYAN, MC_DATUM);
-  drawDisplayText("WEB CONFIG LOGIN", 120, 154,
-                  PanelMono16, TFT_YELLOW, MC_DATUM);
-
   String username = configuredSsid.isEmpty() ? "admin" : configuredSsid;
   String password = configuredSsid.isEmpty() ? "admin" : configuredPassword;
-  int y = drawPortalCredential("User", username, 176);
-  drawPortalCredential("Pass", password, y + 2);
+  String values[] = {String(Config::AP_SSID), String(Config::AP_PASSWORD),
+                     WiFi.softAPIP().toString(), username,
+                     password.isEmpty() ? "(open)" : password};
+  portalSinglePage = configuredSsid.isEmpty() && drawCompactPortalPage(values);
+  if (portalSinglePage) return;
+  int pages = renderPortalPages(false, values);
+  if (portalDisplayPage >= pages) portalDisplayPage = 0;
+  display.fillScreen(TFT_BLACK);
+  renderPortalPages(true, values);
+}
+
+static void drawBootingScreen(const String& ip) {
+  display.fillScreen(TFT_BLACK);
+  drawDisplayText("Caravan RV", 120, 32, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText("Monitoring", 120, 96, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText("Hub", 120, 160, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawDisplayText("Booting", 120, 224, PanelMono36, TFT_WHITE, MC_DATUM);
+  if (!ip.isEmpty()) {
+    drawDisplayText(ip, 120, 288, PanelMono24, TFT_CYAN, MC_DATUM);
+  }
 }
 
 static void drawBootingAddressScreen() {
-  String ip = portalMode ? WiFi.softAPIP().toString()
-                         : WiFi.localIP().toString();
-  display.fillScreen(TFT_BLACK);
-  drawDisplayText("Booting", 120, 130, PanelMono36, TFT_WHITE, MC_DATUM);
-  drawDisplayText("http://", 120, 178,
-                  PanelMono16, TFT_CYAN, MC_DATUM);
-  drawDisplayText(ip, 120, 215,
-                  PanelMono24, TFT_CYAN, MC_DATUM);
+  drawBootingScreen(portalMode ? WiFi.softAPIP().toString()
+                              : WiFi.localIP().toString());
 }
 
 static void drawRuuviRows() {
@@ -988,7 +1017,7 @@ static void drawRuuviRows() {
     drawClockPage();
     return;
   }
-  if ((heardMonitoredSenso4sCount() > 0 || !shellyBatteryIp.isEmpty()) &&
+  if ((monitoredSenso4sCount > 0 || !shellyBatteryIp.isEmpty()) &&
       displayPageIndex == ruuviPageCount) {
     drawSenso4sPage();
     return;
@@ -999,22 +1028,13 @@ static void drawRuuviRows() {
     return;
   }
 
-  drawDisplayText("ENVIRONMENT", 120, 18, PanelMono24, TFT_WHITE, MC_DATUM);
-  int environmentPageIndex = displayPageIndex - (insideIndex >= 0 ? 1 : 0);
-  int firstSensor = environmentPageIndex * 3;
-  int visibleSensors = countRegularRuuvies() - firstSensor;
-  if (visibleSensors > 3) visibleSensors = 3;
-  constexpr int environmentTop = 34;
-  constexpr int environmentHeight = 320 - environmentTop;
-  int sensorHeight = visibleSensors > 0 ? environmentHeight / visibleSensors : 0;
+  int visibleSensors = countRegularRuuvies();
+  int sensorHeight = visibleSensors > 0 ? 320 / visibleSensors : 0;
   int row = 0;
-  int regularIndex = 0;
   for (int i = 0; i < monitoredRuuviCount; i++) {
-    if (i == insideIndex || monitoredRuuviFormats[i] == 6) continue;
-    if (regularIndex++ < firstSensor) continue;
-    int top = environmentTop + row * sensorHeight;
-    int bottom = top + sensorHeight;
-    drawSensorSegment(i, top, bottom);
+    if (!lcdEnvironmentSelected(i)) continue;
+    int top = row * sensorHeight;
+    drawSensorSegment(i, top);
     row++;
     if (row >= visibleSensors) break;
   }
@@ -1074,13 +1094,15 @@ static void finishTouchCalibration() {
   long determinant = touchCalibrationDeterminant();
   if (determinant <= 50000 && determinant >= -50000) {
     touchCalibrationStep = 0;
-    touchCalibrationMessage = "Try again; targets were too close";
+    Serial.println("Touch: targets were too close; try again");
+    touchCalibrationMessage = "RETRY";
     drawTouchCalibrationPage();
     return;
   }
   if (!saveTouchCalibration()) {
     touchCalibrationStep = 0;
-    touchCalibrationMessage = "Could not save calibration";
+    Serial.println("Touch: could not save calibration");
+    touchCalibrationMessage = "SAVE ERROR";
     drawTouchCalibrationPage();
     return;
   }
@@ -1088,7 +1110,7 @@ static void finishTouchCalibration() {
   touchCalibrated = true;
   touchCalibrationActive = false;
   touchCalibrationMessage = "";
-  protectActionMessage = "Touch calibrated";
+  protectActionMessage = "TOUCH OK";
   int protectIndex = protectPageIndex();
   displayPageIndex = protectIndex >= 0 ? protectIndex : 0;
   lastDisplayPageChange = millis();
@@ -1166,6 +1188,7 @@ static void invalidateProtectCameraStatuses() {
   }
   protectStatusIndex = 0;
   nextProtectStatusUpdate = 0;
+  protectStatusRefreshPending = true;
   updatePrivacyIndicator();
 }
 
@@ -1174,7 +1197,14 @@ static void handleTouchPoint(const TS_Point& point) {
     captureTouchCalibrationPoint(point);
     return;
   }
-  if (portalMode) return;
+  if (portalMode) {
+    if (!portalSinglePage) {
+      portalDisplayPage++;
+      lastDisplayPageChange = millis();
+      drawSetupPortalPage();
+    }
+    return;
+  }
 
   int protectPage = protectPageIndex();
   if (protectPage >= 0 &&
@@ -1184,34 +1214,34 @@ static void handleTouchPoint(const TS_Point& point) {
     int x = 0;
     int y = 0;
     if (!mapTouchPoint(point, x, y)) return;
-    if (y >= 232 && y < 288 && x < 80) {
+    if (y >= 270 && y < 315 && x >= 4 && x < 64) {
       pressedProtectButton = 0;
-      protectActionMessage = "Applying privacy ON";
-      drawProtectPage();
+      protectActionMessage = "ON WAIT";
       invalidateProtectCameraStatuses();
+      drawProtectPage();
       String error;
       bool success = protectPrivacy.setManualPrivacy(true, error);
-      protectActionMessage = success ? "Privacy forced on" :
-        (error.indexOf("will retry") >= 0 ? "ON pending; retrying" : "Privacy ON failed");
+      protectActionMessage = success ? "ON OK" :
+        (error.indexOf("will retry") >= 0 ? "ON RETRY" : "ON FAILED");
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
-    } else if (y >= 232 && y < 288 && x < 160) {
+    } else if (y >= 270 && y < 315 && x >= 68 && x < 136) {
       pressedProtectButton = 1;
-      protectActionMessage = "Applying privacy OFF";
-      drawProtectPage();
+      protectActionMessage = "OFF WAIT";
       invalidateProtectCameraStatuses();
+      drawProtectPage();
       String error;
       bool success = protectPrivacy.setManualPrivacy(false, error);
-      protectActionMessage = success ? "Privacy forced off" :
-        (error.indexOf("will retry") >= 0 ? "OFF pending; retrying" : "Privacy OFF failed");
+      protectActionMessage = success ? "OFF OK" :
+        (error.indexOf("will retry") >= 0 ? "OFF RETRY" : "OFF FAILED");
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
-    } else if (y >= 232 && y < 288) {
+    } else if (y >= 270 && y < 315 && x >= 140 && x < 236) {
       pressedProtectButton = 2;
-      protectActionMessage = "Returning to automatic";
-      drawProtectPage();
+      protectActionMessage = "AUTO WAIT";
       invalidateProtectCameraStatuses();
+      drawProtectPage();
       String error;
       bool success = protectPrivacy.setAutomaticMode(error);
-      protectActionMessage = success ? "Automatic mode selected" : "AUTO failed";
+      protectActionMessage = success ? "AUTO OK" : "AUTO FAIL";
       if (!success) Serial.println(("Protect LCD: " + error).c_str());
     } else {
       advanceDisplayPage();
@@ -1258,6 +1288,7 @@ static void refreshProtectCameraStatuses() {
   if (static_cast<int32_t>(now - nextProtectStatusUpdate) < 0) return;
   if (protectStatusIndex >= cameraCount) {
     protectStatusIndex = 0;
+    protectStatusRefreshPending = false;
     nextProtectStatusUpdate = now + PROTECT_STATUS_INTERVAL_MS;
     return;
   }
@@ -1280,15 +1311,17 @@ static void refreshProtectCameraStatuses() {
   protectStatusUpdatedAt[protectStatusIndex] = millis();
   protectStatusIndex++;
   unsigned long refreshedAt = millis();
-  nextProtectStatusUpdate = refreshedAt + PROTECT_STATUS_INTERVAL_MS;
   if (protectStatusIndex >= cameraCount) {
     protectStatusIndex = 0;
+    protectStatusRefreshPending = false;
   }
+  nextProtectStatusUpdate = refreshedAt +
+    (protectStatusRefreshPending ? 0 : PROTECT_STATUS_INTERVAL_MS);
   if (displayPageIndex == protectPageIndex()) drawProtectPage();
 }
 
 static void updatePrivacyIndicator() {
-  PrivacyIndicatorColor color = PrivacyIndicatorColor::Blue;
+  PrivacyIndicatorColor color = PrivacyIndicatorColor::Off;
   int count = protectPrivacy.controlledCameraCount();
   if (!portalMode && WiFi.status() == WL_CONNECTED && count > 0) {
     CameraPrivacyState states[MAX_PROTECT_CAMERAS] = {};
@@ -1312,7 +1345,6 @@ static void updatePrivacyIndicator() {
   digitalWrite(Config::LED_BLUE_PIN, HIGH);
   if (color == PrivacyIndicatorColor::Red) digitalWrite(Config::LED_RED_PIN, LOW);
   else if (color == PrivacyIndicatorColor::Green) digitalWrite(Config::LED_GREEN_PIN, LOW);
-  else digitalWrite(Config::LED_BLUE_PIN, LOW);
   lastColor = static_cast<int>(color);
 }
 
@@ -1829,7 +1861,6 @@ static bool publishMqttDiscovery() {
     String id = "sensor_" + mqttId(monitoredRuuvies[i]);
     String topic = mqttBase() + "/" + id + "/state";
     String name = ruuviDisplayName(i);
-    if (name.isEmpty()) name = "Ruuvi Air";
     auto add = [&](const char* field, const char* label, const char* unit,
                    const char* deviceClass) {
       if (!mqttDiscover(id, name, topic, field, label, unit, deviceClass)) ok = false;
@@ -2006,34 +2037,39 @@ void handleRoot() {
     return;
   }
   buildRuuviCandidates();
-  String selectedRuuviList;
-  String nearbyRuuviList;
-  int newRuuviCandidateCount = 0;
+  String selectedRuuviList[2];
+  String nearbyRuuviList[2];
+  int newRuuviCandidateCount[2] = {};
+  int ruuviCandidateCount[2] = {};
   for (int i = 0; i < configRuuviCount; i++) {
     String index = String(i);
     String mac = configRuuvies[i];
     int monitoredIndex = findMonitoredRuuvi(mac);
     bool selected = monitoredIndex >= 0;
     uint8_t format = configRuuviFormats[i];
+    int category = format == BTHOME_FORMAT ? 1 : 0;
+    ruuviCandidateCount[category]++;
     uint8_t available = fieldsForFormat(format);
-    uint8_t selectedFields = selected ? monitoredRuuviMasks[monitoredIndex] : available;
+    uint8_t selectedFields = selected ? monitoredRuuviMasks[monitoredIndex]
+      : format == 6 ? AIR_FIELDS_DEFAULT : available;
     uint8_t selectedAirFields = selected
       ? monitoredAirDisplayMasks[monitoredIndex]
-      : AIR_DISPLAY_DEFAULT;
-    String name = selected
-      ? monitoredRuuviNames[monitoredIndex]
-      : (format == 6 ? "" : "Tag " + String(i + 1));
-    if (format == 6 && isDefaultAirName(name)) name = "";
-    String ruuviCandidateHtml = "<fieldset><legend>" + mac + "</legend>"
+      : 0;
+    String ruuviCandidateHtml = "<fieldset><legend>" +
+      (format == 6 ? "Air quality (" + mac + ")" : mac) + "</legend>"
       "<input type='hidden' name='mac" + index + "' value='" + mac + "'>"
       "<input type='hidden' name='format" + index + "' value='" + String(format) + "'>"
-      "<label><input type='checkbox' name='monitor" + index + "' value='1'" +
-      (selected ? " checked" : "") + "> Monitor</label><br>"
-      "<label>Name <input name='name" + index + "' maxlength='" +
-      String(MAX_RUUVI_NAME_LENGTH) + "' value='" +
-      escapeHtml(name) + "'" +
-      "></label><span>Measurements to display:</span>"
-      "<div class='measurement-options'>";
+      "<label><input type='checkbox' " +
+      (format != 6 ? "class='environment-monitor' " : "") +
+      "name='monitor" + index + "' value='1'" +
+      (selected ? " checked" : "") + "> Monitor</label><br>";
+    if (format != 6) {
+      String name = selected ? monitoredRuuviNames[monitoredIndex]
+                             : "Tag " + String(i + 1);
+      ruuviCandidateHtml += "<label>Name <input name='name" + index + "' maxlength='" +
+        String(MAX_RUUVI_NAME_LENGTH) + "' value='" + escapeHtml(name) +
+        "'></label>";
+    }
     auto addField = [&](uint8_t bit, const char* field, const char* label) {
       if (!(available & bit)) return;
       ruuviCandidateHtml += "<label class='measurement-option'><input type='checkbox' name='" +
@@ -2041,6 +2077,18 @@ void handleRoot() {
         "' value='1'" + ((selectedFields & bit) ? " checked" : "") + "> " +
         label + "</label> ";
     };
+    if (format == 6) {
+      ruuviCandidateHtml += "<p>The score is always shown. Choose up to four readings; "
+        "selecting another removes the oldest selection. Other measurements remain "
+        "available to Home Assistant. Saved selections start in the order listed.</p>"
+        "<div class='air-readings'>"
+        "<span class='air-reading-count' aria-live='polite'>" +
+        String(airReadingCount(selectedFields, selectedAirFields)) + " / 4 selected</span>"
+        "<div class='measurement-options'>";
+    } else {
+      ruuviCandidateHtml += "<span>Measurements to display:</span>"
+        "<div class='measurement-options'>";
+    }
     addField(FIELD_TEMPERATURE, "temp", "Temperature");
     addField(FIELD_HUMIDITY, "humidity", "Humidity");
     addField(FIELD_PRESSURE, "pressure", "Pressure");
@@ -2050,32 +2098,37 @@ void handleRoot() {
       ruuviCandidateHtml += "<small>Battery level is shown automatically.</small>";
     }
     if (format == 6) {
-      auto addAirField = [&](uint8_t bit, const char* field,
-                             const char* label) {
+      auto addAirField = [&](uint8_t bit, const char* field, const char* label) {
         ruuviCandidateHtml += "<label class='measurement-option'><input type='checkbox' name='" +
           String(field) + index + "' value='1'" +
-          ((selectedAirFields & bit) ? " checked" : "") + "> " +
-          label + "</label> ";
+          ((selectedAirFields & bit) ? " checked" : "") + "> " + label + "</label> ";
       };
-      addAirField(AIR_DISPLAY_SCORE, "airscore", "Air quality score");
       addAirField(AIR_DISPLAY_VOC, "voc", "VOC index");
       addAirField(AIR_DISPLAY_NOX, "nox", "NOx index");
-      addAirField(AIR_DISPLAY_ABS_HUMIDITY, "abshumidity",
-                  "Absolute humidity");
+      addAirField(AIR_DISPLAY_ABS_HUMIDITY, "abshumidity", "Absolute humidity");
     }
-    ruuviCandidateHtml += "</div></fieldset>";
-    String& targetList = selected ? selectedRuuviList : nearbyRuuviList;
+    ruuviCandidateHtml += format == 6 ? "</div></div>" : "</div>";
+    ruuviCandidateHtml += "</fieldset>";
+    String& targetList = selected ? selectedRuuviList[category] : nearbyRuuviList[category];
     targetList += ruuviCandidateHtml;
-    if (!selected) newRuuviCandidateCount++;
+    if (!selected) newRuuviCandidateCount[category]++;
   }
-  if (selectedRuuviList.isEmpty()) selectedRuuviList = "<p>No sensors selected.</p>";
-  if (newRuuviCandidateCount == 0) {
-    nearbyRuuviList = "<p>No new sensors found. Scan to discover nearby devices.</p>";
+  String ruuviLists[2];
+  for (int category = 0; category < 2; category++) {
+    if (selectedRuuviList[category].isEmpty()) {
+      selectedRuuviList[category] = "<p>No sensors selected.</p>";
+    }
+    if (newRuuviCandidateCount[category] == 0) {
+      nearbyRuuviList[category] =
+        "<p>No new sensors found. Scan to discover nearby devices.</p>";
+    }
+    ruuviLists[category] =
+      "<div class='presence-list'>" + selectedRuuviList[category] + "</div>"
+      "<details><summary>Nearby " + String(category == 0 ? "Ruuvi" : "BTHome") +
+      " devices (" + String(newRuuviCandidateCount[category]) +
+      ")</summary><div class='presence-list'>" + nearbyRuuviList[category] +
+      "</div></details>";
   }
-  String ruuviList = "<div class='presence-list'>" + selectedRuuviList + "</div>"
-    "<details><summary>Nearby Ruuvi devices (" +
-    String(newRuuviCandidateCount) + ")</summary><div class='presence-list'>" +
-    nearbyRuuviList + "</div></details>";
 
   String selectedSenso4sList;
   String nearbySenso4sList;
@@ -2093,9 +2146,14 @@ void handleRoot() {
       identifier.substring(12) + "</legend>"
       "<input type='hidden' name='senso_mac" + index + "' value='" +
       identifier + "'>"
-      "<label><input type='checkbox' name='senso_monitor" + index +
-      "' value='1'" + (selected ? " checked" : "") + "> Monitor</label><br>"
-      "<label>Name <input name='senso_name" + index + "' maxlength='" +
+      "<label>Display position <select name='senso_slot" + index + "'>"
+      "<option value='none'" + (!selected ? " selected" : "") + ">Not monitored</option>"
+      "<option value='left'" +
+      (selected && monitoredSenso4sSlots[monitoredIndex] == 0 ? " selected" : "") +
+      ">Gas L (left)</option><option value='right'" +
+      (selected && monitoredSenso4sSlots[monitoredIndex] == 1 ? " selected" : "") +
+      ">Gas R (right)</option></select></label>"
+      "<label>Device name <input name='senso_name" + index + "' maxlength='" +
       String(MAX_RUUVI_NAME_LENGTH) + "' value='" + escapeHtml(name) +
       "'></label>";
     String gasStatus = candidate.gasLevelPercent >= 0
@@ -2183,7 +2241,8 @@ void handleRoot() {
   }
   String bleCandidatesHtml = "<details><summary>Nearby BLE devices (" +
     String(newBleCandidateCount) + ")</summary>"
-    "<p>Select discovered devices to add them to BLE presence monitoring.</p>"
+    "<p>Select discovered devices to add them to BLE presence monitoring. "
+    "The scan list holds up to 32 devices.</p>"
     "<div id='ble-candidates' class='presence-list'>";
   for (int i = 0; i < discoveredBleDeviceCount; i++) {
     const DiscoveredBleDevice& device = discoveredBleDevices[i];
@@ -2201,6 +2260,10 @@ void handleRoot() {
 
   String protectHtml = protectPrivacy.settingsHtml(bleCandidatesHtml);
 
+  String page = server.hasArg("page") ? server.arg("page") : "home";
+  if (page != "networking" && page != "ruuvi" && page != "bthome" &&
+      page != "senso4s" && page != "presence" && page != "protect" &&
+      page != "battery" && page != "system") page = "home";
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   server.send(200, "text/html", "");
@@ -2208,7 +2271,7 @@ void handleRoot() {
     "<!doctype html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<meta name='color-scheme' content='light'>"
-    "<title>Ruuvi LCD setup</title><style>")));
+    "<title>Caravan RV Monitoring Hub</title><style>")));
   server.sendContent_P(PSTR(R"CSS(
     :root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#17212b;background:#eef2f6}
     *{box-sizing:border-box}
@@ -2228,10 +2291,10 @@ void handleRoot() {
     .presence-list{margin:.55rem 0}
     label.presence-item{display:flex;align-items:flex-start;gap:.45rem;margin:.3rem 0;padding:.6rem .7rem;border:1px solid #dce5eb;border-radius:9px;background:#fff}
     label.presence-item input[type=checkbox]{flex:0 0 auto;margin:.18rem 0 0}
-    input:not([type=checkbox]):not([type=hidden]),textarea{display:block;width:100%;max-width:100%;margin-top:.35rem;padding:.7rem .8rem;border:1px solid #cbd6dd;border-radius:9px;background:#fbfcfd;color:#15232c;font:inherit}
-    input:focus,textarea:focus{outline:3px solid #14b8a633;border-color:#0f8b82}
+    input:not([type=checkbox]):not([type=hidden]),textarea,select{display:block;width:100%;max-width:100%;margin-top:.35rem;padding:.7rem .8rem;border:1px solid #cbd6dd;border-radius:9px;background:#fbfcfd;color:#15232c;font:inherit}
+    input:focus,textarea:focus,select:focus{outline:3px solid #14b8a633;border-color:#0f8b82}
     input[type=checkbox]{width:1.05rem;height:1.05rem;margin:0 .5rem 0 0;vertical-align:-.15rem;accent-color:#0f766e}
-    fieldset{margin:.8rem 0;padding:.85rem 1rem;border:1px solid #dce5eb;border-radius:12px;background:#f8fafb}
+    fieldset{min-width:0;margin:.8rem 0;padding:.85rem 1rem;border:1px solid #dce5eb;border-radius:12px;background:#f8fafb}
     legend{padding:0 .35rem;color:#38515b;font-weight:650}
     button{min-height:42px;margin:.45rem .35rem .45rem 0;padding:.6rem 1rem;border:0;border-radius:9px;background:#0f766e;color:#fff;font:inherit;font-weight:650;cursor:pointer;transition:background .15s,transform .15s}
     button:hover{background:#0b5f59;transform:translateY(-1px)}
@@ -2242,14 +2305,59 @@ void handleRoot() {
     details{margin:.6rem 0;padding:.8rem 1rem;border:1px solid #dce5eb;border-radius:10px;background:#f8fafb}
     summary{color:#28525a;font-weight:650;cursor:pointer}
     small{color:#64737d}
-    @media(max-width:560px){.page{padding:20px 12px 36px}form{padding:16px;border-radius:13px}button{width:100%;margin:.4rem 0}}
+    nav{display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:1.2rem}
+    nav a{padding:.5rem .75rem;border-radius:8px;background:#fff;color:#0b5f59;text-decoration:none}
+    .nav-toggle-input,.nav-toggle-label{display:none}
+    .setup-page,.sensor-form,.protect-form{display:none}
+    body[data-page=home] .page-home,body[data-page=networking] .page-networking,
+    body[data-page=ruuvi] .page-ruuvi,body[data-page=bthome] .page-bthome,
+    body[data-page=senso4s] .page-senso4s,body[data-page=presence] .page-presence,
+    body[data-page=protect] .page-protect,body[data-page=battery] .page-battery,
+    body[data-page=system] .page-system{display:block}
+    body[data-page=ruuvi] .sensor-form,body[data-page=bthome] .sensor-form,
+    body[data-page=senso4s] .sensor-form,body[data-page=presence] .protect-form,
+    body[data-page=protect] .protect-form{display:block}
+    @media(max-width:560px){
+      .page{padding:20px 12px 36px}
+      form{padding:16px;border-radius:13px}
+      button{width:100%;margin:.4rem 0}
+      legend{max-width:100%;overflow-wrap:anywhere}
+      .presence-item,summary{overflow-wrap:anywhere}
+      .measurement-options{flex-wrap:wrap;white-space:normal;overflow-x:visible}
+      .measurement-options label.measurement-option{flex:0 1 auto}
+      .nav-toggle-input{display:block;position:absolute;width:1px;height:1px;opacity:0}
+      .nav-toggle-label{display:flex;align-items:center;justify-content:space-between;min-height:44px;margin:0 0 .5rem;padding:.5rem .75rem;border:1px solid #dce5eb;border-radius:8px;background:#fff;color:#0b5f59;font-weight:650;cursor:pointer}
+      .nav-toggle-label::after{content:'+'}
+      .nav-toggle-input:checked+.nav-toggle-label::after{content:'-'}
+      .nav-toggle-input:focus-visible+.nav-toggle-label{outline:3px solid #14b8b4;outline-offset:2px}
+      .nav-toggle-input:not(:checked)+.nav-toggle-label+nav{display:none}
+      nav a{min-height:44px;display:flex;align-items:center}
+    }
   )CSS"));
+  server.sendContent("</style></head><body data-page='" + page + "'><main class='page'>");
   server.sendContent(String(F(
-    "</style></head><body><main class='page'>"
-    "<header class='page-header'><div class='eyebrow'>ESP32 sensor dashboard</div>"
-    "<h1>Nearby sensors</h1><p>Manage sensors, privacy presence, and network settings.</p>"
-    "</header>")));
+    "<header class='page-header'><div class='eyebrow'>Caravan RV Monitoring Hub</div>"
+    "<h1>Setup</h1><p>Manage sensors, privacy presence, and network settings.</p>"
+    "</header><input type='checkbox' id='nav-toggle' class='nav-toggle-input'>"
+    "<label for='nav-toggle' class='nav-toggle-label'>Setup pages</label>"
+    "<nav aria-label='Setup pages'>"
+    "<a href='/'>Home</a><a href='/?page=networking'>Networking</a>"
+    "<a href='/?page=presence'>Presence monitoring</a>"
+    "<a href='/?page=protect'>UniFi Protect</a>"
+    "<a href='/?page=battery'>RV battery</a>"
+    "<a href='/?page=system'>Display &amp; system</a>")));
+  if (ruuviCandidateCount[0] > 0) {
+    server.sendContent("<a href='/?page=ruuvi'>Ruuvi</a>");
+  }
+  if (ruuviCandidateCount[1] > 0) {
+    server.sendContent("<a href='/?page=bthome'>BTHome</a>");
+  }
+  if (senso4sCandidateCount > 0) {
+    server.sendContent("<a href='/?page=senso4s'>Senso4s</a>");
+  }
+  server.sendContent("</nav>");
   server.sendContent(String(F(
+    "<div class='setup-page page-networking'>"
     "<h2>Wi-Fi setup</h2>"
     "<form action='/wifi' method='post'>"
     "<p>Leave fields blank to keep the saved credentials.</p>"
@@ -2265,6 +2373,7 @@ void handleRoot() {
     "Use an open network</label><br><br>"
     "<button type='submit'>Save WiFi settings</button></form>")));
   server.sendContent(String(F(
+    "</div><div class='setup-page page-battery'>"
     "<form action='/battery' method='post'>"
     "<h3>RV battery (Shelly UNI)</h3>"
     "<p>Enter the Shelly UNI's IPv4 address. Leave blank to disable. "
@@ -2284,6 +2393,7 @@ void handleRoot() {
     "'></label>"
     "<button type='submit'>Save battery monitor</button></form>")));
   server.sendContent(String(F(
+    "</div><div class='setup-page page-networking'>"
     "<form action='/mqtt' method='post'><h3>Home Assistant MQTT</h3>"
     "<p>Use a trusted network: MQTT credentials and readings are sent "
     "without encryption. Leave the host blank to disable MQTT.</p>"
@@ -2306,10 +2416,11 @@ void handleRoot() {
   server.sendContent(mqttHost.isEmpty() ? "disabled" :
                      mqttClient.connected() ? "connected" : "not connected");
   server.sendContent(String(F(
-    "</p><button type='submit'>Save MQTT settings</button></form>")));
+    "</p><button type='submit'>Save MQTT settings</button></form></div>")));
   server.sendContent(String(F(
+    "<section class='setup-page page-home'><h2>Nearby devices</h2>"
     "<button type='button' onclick='scanNearby(this)'>Scan nearby (Classic Bluetooth, then BLE)</button>"
-    "<p id='nearby-scan-status'></p>"
+    "<p id='nearby-scan-status'></p></section>"
     "<script>async function scanNearby(button){"
     "const status=document.getElementById('nearby-scan-status');button.disabled=true;"
     "try{status.textContent='Scanning Classic Bluetooth...';"
@@ -2338,17 +2449,57 @@ void handleRoot() {
     "window.location.replace('/?refresh='+Date.now())"
     "}catch(e){status.textContent=e.message;button.disabled=false}}"
     "</script>"
-    "<form action='/ruuvi' method='post'>"
-    "<h3>Sensors</h3>"
-    "<p>Choose up to four devices (maximum three Environment sensors), names, and measurements. Compatible devices appear together in this list.</p>")));
-  server.sendContent(ruuviList);
+    "<form class='sensor-form' action='/ruuvi' method='post'>"
+    "<section class='setup-page page-ruuvi'><h2>Ruuvi sensors</h2>"
+    "<p>Choose sensors and their displayed measurements. Up to four sensors "
+    "can be monitored in total, including at most two Environment sensors across "
+    "Ruuvi and BTHome. Selecting a third replaces the oldest selection.</p>"
+    "<p class='environment-count' aria-live='polite'></p>")));
+  server.sendContent(ruuviLists[0]);
   server.sendContent(String(F(
-    "<h3>Senso4s scales</h3>"
-    "<p>Select up to two scales to monitor and assign each a name. Use the Senso4s app for scale setup and calibration; this hub only monitors advertisements.</p>")));
+    "<button type='submit'>Save sensor settings</button></section>"
+    "<section class='setup-page page-bthome'><h2>BTHome sensors</h2>"
+    "<p>Choose sensors and their displayed measurements. Up to four sensors "
+    "can be monitored in total, including at most two Environment sensors across "
+    "Ruuvi and BTHome. Selecting a third replaces the oldest selection.</p>"
+    "<p class='environment-count' aria-live='polite'></p>")));
+  server.sendContent(ruuviLists[1]);
+  server.sendContent(String(F(
+    "<button type='submit'>Save sensor settings</button></section>")));
+  server.sendContent(String(F(
+    "<script>const environmentBoxes=Array.from(document.querySelectorAll('.environment-monitor'));"
+    "let environmentOrder=environmentBoxes.filter(box=>box.checked);"
+    "function updateEnvironmentCount(){document.querySelectorAll('.environment-count').forEach(count=>"
+    "count.textContent=environmentOrder.length+' / 2 Environment sensors selected'"
+    "+(environmentOrder.length>2?' - reduce to two before saving.':''))}"
+    "environmentBoxes.forEach(box=>box.addEventListener('change',()=>{"
+    "environmentOrder=environmentOrder.filter(item=>item!==box);"
+    "if(box.checked){environmentOrder.push(box);"
+    "while(environmentOrder.length>2)environmentOrder.shift().checked=false}"
+    "updateEnvironmentCount()}));updateEnvironmentCount();"
+    "document.querySelector('.sensor-form').addEventListener('submit',e=>{"
+    "if(environmentOrder.length>2){e.preventDefault();"
+    "alert('Select at most two Environment sensors across Ruuvi and BTHome before saving.')}});"
+    "document.querySelectorAll('.air-readings').forEach(group=>{"
+    "const boxes=Array.from(group.querySelectorAll('input[type=checkbox]'));"
+    "const count=group.querySelector('.air-reading-count');"
+    "let order=boxes.filter(box=>box.checked);"
+    "function update(){count.textContent=order.length+' / 4 selected'}"
+    "boxes.forEach(box=>box.addEventListener('change',()=>{"
+    "order=order.filter(item=>item!==box);"
+    "if(box.checked)order.push(box);"
+    "while(order.length>4)order.shift().checked=false;"
+    "update()}));update()});</script>")));
+  server.sendContent(String(F(
+    "<section class='setup-page page-senso4s'><h2>Senso4s scales</h2>"
+    "<p>Choose Gas L or Gas R for each scale to monitor. Device names are used "
+    "in Home Assistant. Use the Senso4s app for setup and calibration; this hub "
+    "only monitors advertisements.</p>")));
   server.sendContent(senso4sList);
-  server.sendContent(String(F("<button type='submit'>Save sensor settings</button></form>")));
+  server.sendContent(String(F("<button type='submit'>Save sensor settings</button></section></form>")));
   server.sendContent(protectHtml);
   server.sendContent(String(F(
+    "<div class='setup-page page-system'>"
     "<form action='/touch/calibrate' method='post'>"
     "<h3>LCD touchscreen</h3>"
     "<p>Start calibration here, then touch the four targets shown on the LCD.</p>"
@@ -2359,7 +2510,7 @@ void handleRoot() {
     "<form action='/system/factory-reset' method='post' "
     "onsubmit=\"return confirm('Factory reset erases all saved settings and reboots the device. Continue?');\">"
     "<button class='danger' type='submit'>Factory reset</button></form>"
-    "</main></body></html>")));
+    "</div></main></body></html>")));
   server.sendContent("");
 }
 
@@ -2393,8 +2544,7 @@ void handleWifi() {
     server.send(500, "text/plain", "Could not save all WiFi settings");
     return;
   }
-  server.send(200, "text/plain",
-              "WiFi settings saved. Reboot the device to apply them.");
+  sendSaveResponse(server, "WiFi settings saved. Reboot the device to apply them.");
 }
 
 void handleShellyBatteryConfig() {
@@ -2429,15 +2579,22 @@ void handleShellyBatteryConfig() {
     server.send(500, "text/plain", "Could not open battery monitor settings");
     return;
   }
-  bool addressSaved = preferences.putString("shelly_ip", address) > 0 &&
-    preferences.getString("shelly_ip", "") == address;
+  bool addressSaved = address.isEmpty()
+    ? (!preferences.isKey("shelly_ip") ||
+       (preferences.remove("shelly_ip") && !preferences.isKey("shelly_ip")))
+    : (preferences.putString("shelly_ip", address) == address.length() &&
+       preferences.getString("shelly_ip", "") == address);
   bool thresholdSaved =
-    preferences.putFloat("shelly_threshold", threshold) == sizeof(float) &&
-    preferences.getFloat("shelly_threshold", DEFAULT_SHELLY_CHARGING_THRESHOLD) ==
+    preferences.putFloat(SHELLY_THRESHOLD_KEY, threshold) == sizeof(float) &&
+    preferences.getFloat(SHELLY_THRESHOLD_KEY, DEFAULT_SHELLY_CHARGING_THRESHOLD) ==
       threshold;
   preferences.end();
   if (!addressSaved || !thresholdSaved) {
-    server.send(500, "text/plain", "Could not save battery monitor settings");
+    Serial.printf("Battery monitor settings save failed: IP=%s threshold=%s\n",
+                  addressSaved ? "ok" : "failed",
+                  thresholdSaved ? "ok" : "failed");
+    server.send(500, "text/plain",
+      "Could not save all battery monitor settings; some values may have been stored. Retry.");
     return;
   }
 
@@ -2448,8 +2605,7 @@ void handleShellyBatteryConfig() {
   mqttDiscoveryPending = true;
   lastMqttDiscovery = 0;
   lastMqttPublish = 0;
-  server.send(200, "text/html",
-    "<p>Battery monitor settings saved.</p><p><a href='/'>Back</a></p>");
+  sendSaveResponse(server, "Battery monitor settings saved.");
   drawRuuviRows();
 }
 
@@ -2512,8 +2668,7 @@ void handleMqttConfig() {
   lastMqttAttempt = 0;
   mqttDiscoveryPending = true;
   lastMqttDiscovery = 0;
-  server.send(200, "text/html",
-    "<p>MQTT settings saved.</p><p><a href='/'>Back</a></p>");
+  sendSaveResponse(server, "MQTT settings saved.");
 }
 
 void handleReboot() {
@@ -2581,14 +2736,15 @@ static void checkBootButton() {
   if (!performFactoryReset(error)) {
     Serial.println(error.c_str());
     display.fillScreen(TFT_BLACK);
-    drawDisplayText("RESET FAILED", 120, 130, PanelMono24, TFT_RED, MC_DATUM);
-    drawDisplayText("See serial log", 120, 165, PanelMono16, TFT_WHITE, MC_DATUM);
+    drawDisplayText("RESET", 120, 22, PanelMono36, TFT_RED, MC_DATUM);
+    drawDisplayText("FAILED", 120, 67, PanelMono36, TFT_RED, MC_DATUM);
+    drawDisplayText("SEE LOG", 120, 112, PanelMono36, TFT_WHITE, MC_DATUM);
     return;
   }
 
   display.fillScreen(TFT_BLACK);
-  drawDisplayText("FACTORY RESET", 120, 130, PanelMono24, TFT_WHITE, MC_DATUM);
-  drawDisplayText("Release BOOT", 120, 165, PanelMono16, TFT_LIGHTGREY, MC_DATUM);
+  drawDisplayText("RELEASE", 120, 22, PanelMono36, TFT_LIGHTGREY, MC_DATUM);
+  drawDisplayText("BOOT", 120, 67, PanelMono36, TFT_LIGHTGREY, MC_DATUM);
   Serial.println("Factory reset complete; release BOOT to reboot");
   while (digitalRead(Config::BOOT_BUTTON_PIN) == LOW) delay(20);
   delay(250);
@@ -2604,6 +2760,7 @@ void handleRuuvi() {
   uint8_t newFormats[MAX_MONITORED_RUUVI] = {};
   String newSenso4sIdentifiers[MAX_SENSO4S_DEVICES];
   String newSenso4sNames[MAX_SENSO4S_DEVICES];
+  uint8_t newSenso4sSlots[MAX_SENSO4S_DEVICES] = {};
   int newSenso4sCount = 0;
   int newCount = 0;
   int newRegularCount = 0;
@@ -2627,8 +2784,8 @@ void handleRuuvi() {
     uint8_t format = server.hasArg("format" + index)
       ? (uint8_t)server.arg("format" + index).toInt()
       : 0;
-    if (format != 6 && ++newRegularCount > 3) {
-      server.send(400, "text/plain", "Monitor up to three Environment sensors");
+    if (format != 6 && ++newRegularCount > MAX_LCD_DEVICES) {
+      server.send(400, "text/plain", "Monitor up to two Environment sensors");
       return;
     }
     uint8_t available = fieldsForFormat(format);
@@ -2641,27 +2798,29 @@ void handleRuuvi() {
     mask &= available;
     uint8_t airDisplayMask = 0;
     if (format == 6) {
-      if (server.hasArg("airscore" + index)) airDisplayMask |= AIR_DISPLAY_SCORE;
       if (server.hasArg("voc" + index)) airDisplayMask |= AIR_DISPLAY_VOC;
       if (server.hasArg("nox" + index)) airDisplayMask |= AIR_DISPLAY_NOX;
       if (server.hasArg("abshumidity" + index)) {
         airDisplayMask |= AIR_DISPLAY_ABS_HUMIDITY;
       }
+      if (airReadingCount(mask, airDisplayMask) > AIR_READING_LIMIT) {
+        server.send(400, "text/plain", "Select up to four Air quality readings");
+        return;
+      }
     }
-    if (mask == 0 && airDisplayMask == 0) {
+    if (format != 6 && mask == 0) {
       server.send(400, "text/plain",
                   "Select at least one display item for each monitored sensor");
       return;
     }
 
-    String name = server.hasArg("name" + index) ? server.arg("name" + index) : "";
-    name.trim();
-    if (format == 6 && isDefaultAirName(name)) {
-      name = "";
-    } else if (name.isEmpty()) {
-      name = "Tag " + String(newCount + 1);
+    String name;
+    if (format != 6) {
+      name = server.hasArg("name" + index) ? server.arg("name" + index) : "";
+      name.trim();
+      if (name.isEmpty()) name = "Tag " + String(newCount + 1);
+      name = truncateUtf8(name, MAX_RUUVI_NAME_LENGTH);
     }
-    if (!name.isEmpty()) name = truncateUtf8(name, MAX_RUUVI_NAME_LENGTH);
 
     newMacs[newCount] = mac;
     newNames[newCount] = name;
@@ -2674,7 +2833,19 @@ void handleRuuvi() {
   for (int i = 0; i < MAX_SENSO4S_CANDIDATES; i++) {
     String index = String(i);
     String macKey = "senso_mac" + index;
-    if (!server.hasArg(macKey) || !server.hasArg("senso_monitor" + index)) continue;
+    if (!server.hasArg(macKey)) continue;
+    String slotKey = "senso_slot" + index;
+    if (!server.hasArg(slotKey)) {
+      server.send(400, "text/plain", "Missing Senso4s display position; reload the settings page");
+      return;
+    }
+    String slotValue = server.arg(slotKey);
+    if (slotValue == "none") continue;
+    if (slotValue != "left" && slotValue != "right") {
+      server.send(400, "text/plain", "Invalid Senso4s display position");
+      return;
+    }
+    int slot = slotValue == "left" ? 0 : 1;
     String identifier = server.arg(macKey);
     identifier.trim();
     identifier.toUpperCase();
@@ -2687,9 +2858,16 @@ void handleRuuvi() {
     for (int j = 0; j < newSenso4sCount; j++) {
       if (newSenso4sIdentifiers[j] == identifier) duplicate = true;
     }
-    if (duplicate) continue;
+    if (duplicate) {
+      server.send(400, "text/plain", "A Senso4s scale can only be selected once");
+      return;
+    }
     if (newSenso4sCount >= MAX_SENSO4S_DEVICES) {
       server.send(400, "text/plain", "Monitor up to two Senso4s scales");
+      return;
+    }
+    if (findSenso4sSlot(newSenso4sSlots, newSenso4sCount, slot) >= 0) {
+      server.send(400, "text/plain", "Choose a different position for each Senso4s scale");
       return;
     }
     String nameKey = "senso_name" + index;
@@ -2700,6 +2878,7 @@ void handleRuuvi() {
 
     newSenso4sIdentifiers[newSenso4sCount] = identifier;
     newSenso4sNames[newSenso4sCount] = name;
+    newSenso4sSlots[newSenso4sCount] = static_cast<uint8_t>(slot);
     newSenso4sCount++;
   }
 
@@ -2734,6 +2913,8 @@ void handleRuuvi() {
       i < monitoredSenso4sCount ? newSenso4sIdentifiers[i] : "";
     monitoredSenso4sNames[i] =
       i < monitoredSenso4sCount ? newSenso4sNames[i] : "";
+    monitoredSenso4sSlots[i] =
+      i < monitoredSenso4sCount ? newSenso4sSlots[i] : 0;
     monitoredSenso4sReadings[i] = Senso4sReading();
     if (i >= monitoredSenso4sCount) continue;
 
@@ -2758,31 +2939,47 @@ void handleRuuvi() {
     server.send(500, "text/plain", "Could not open sensor settings for saving");
     return;
   }
+  bool airSelectionsSaved = true;
   for (int i = 0; i < monitoredRuuviCount; i++) {
     preferences.putString(("mac" + String(i)).c_str(), monitoredRuuvies[i]);
     preferences.putString(("name" + String(i)).c_str(), monitoredRuuviNames[i]);
-    preferences.putUChar(("mask" + String(i)).c_str(), monitoredRuuviMasks[i]);
-    preferences.putUChar(("airmask" + String(i)).c_str(),
-                         monitoredAirDisplayMasks[i]);
+    bool maskSaved = preferences.putUChar(("mask" + String(i)).c_str(),
+                                          monitoredRuuviMasks[i]) > 0;
+    bool airMaskSaved = preferences.putUChar(("airmask" + String(i)).c_str(),
+                                             monitoredAirDisplayMasks[i]) > 0;
     preferences.putUChar(("format" + String(i)).c_str(), monitoredRuuviFormats[i]);
+    bool markerSaved = preferences.putBool(("aircfg" + String(i)).c_str(), true) > 0;
+    airSelectionsSaved = maskSaved && airMaskSaved && markerSaved && airSelectionsSaved;
   }
   preferences.putString("ruuvi_mac", ruuviMac);
   preferences.putInt("ruuvi_count", monitoredRuuviCount);
   preferences.putInt("senso_count", monitoredSenso4sCount);
+  bool slotsSaved = true;
   for (int i = 0; i < monitoredSenso4sCount; i++) {
     preferences.putString(("senso_mac" + String(i)).c_str(),
                           monitoredSenso4sIdentifiers[i]);
     preferences.putString(("senso_name" + String(i)).c_str(),
                           monitoredSenso4sNames[i]);
+    slotsSaved = preferences.putUChar(("senso_slot" + String(i)).c_str(),
+                                      monitoredSenso4sSlots[i]) > 0 && slotsSaved;
   }
   preferences.end();
+  if (!airSelectionsSaved) {
+    Serial.println("Ruuvi: could not save display selections");
+    server.send(500, "text/plain", "Could not save sensor display selections");
+    return;
+  }
+  if (!slotsSaved) {
+    Serial.println("Senso4s: could not save display positions");
+    server.send(500, "text/plain", "Could not save Senso4s display positions");
+    return;
+  }
   mqttDiscoveryPending = true;
   lastMqttDiscovery = 0;
   lastMqttPublish = 0;
-  server.send(200, "text/html",
-    "<p>Saved " + String(monitoredRuuviCount) + " sensor(s) and " +
-    String(monitoredSenso4sCount) + " Senso4s scale(s).</p>" +
-    "</p><p><a href='/'>Back</a></p>");
+  sendSaveResponse(server,
+    "Saved " + String(monitoredRuuviCount) + " sensor(s) and " +
+    String(monitoredSenso4sCount) + " Senso4s scale(s).");
   drawRuuviRows();
 }
 
@@ -2896,10 +3093,25 @@ void handleTouchCalibration() {
   if (!authenticateWebConfig(server)) return;
   beginTouchCalibration();
   server.send(200, "text/html",
-    "<!doctype html><html><body><h1>Touchscreen calibration started</h1>"
-    "<p>Touch each of the four targets shown on the LCD. The display will "
-    "return to its dashboard after calibration is saved.</p>"
-    "<p><a href='/'>Back to configuration</a></p></body></html>");
+    "<!doctype html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+    "<body><h1>Touchscreen calibration started</h1>"
+    "<p id='s'>Touch each of the four targets shown on the LCD. This page "
+    "returns to the main page after calibration is saved.</p>"
+    "<p><a href='/'>Back to configuration</a></p><script>"
+    "function poll(){fetch('/touch/status',{cache:'no-store'})"
+    ".then(r=>r.json()).then(d=>{if(d.active){setTimeout(poll,1000);return}"
+    "document.getElementById('s').textContent="
+    "'Calibration saved. Returning to the main page in 5 seconds.';"
+    "setTimeout(()=>location.replace('/'),5000)})"
+    ".catch(()=>setTimeout(poll,2000))}poll();"
+    "</script></body></html>");
+}
+
+void handleTouchCalibrationStatus() {
+  if (!authenticateWebConfig(server)) return;
+  server.send(200, "application/json",
+    touchCalibrationActive ? "{\"active\":true}" : "{\"active\":false}");
 }
 
 void setupWebServer() {
@@ -2914,6 +3126,7 @@ void setupWebServer() {
   server.on("/ruuvi/scan-status", HTTP_GET, handleRuuviScanStatus);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/touch/calibrate", HTTP_POST, handleTouchCalibration);
+  server.on("/touch/status", HTTP_GET, handleTouchCalibrationStatus);
   protectPrivacy.registerRoutes(server);
   server.begin();
 }
@@ -2932,14 +3145,20 @@ void connectWifi() {
   preferences.begin("iot", true);
   configuredSsid = preferences.getString("ssid", "");
   configuredPassword = preferences.getString("password", "");
+  lcdEnvironmentConfigured = preferences.getBool("lcd_env_set", false);
+  lcdCameraConfigured = preferences.getBool("lcd_cam_set", false);
+  for (int i = 0; i < MAX_LCD_DEVICES; i++) {
+    lcdEnvironmentIds[i] = preferences.getString(("lcd_env" + String(i)).c_str(), "");
+    lcdCameraIds[i] = preferences.getString(("lcd_cam" + String(i)).c_str(), "");
+  }
   mqttHost = preferences.getString("mqtt_host", "");
   mqttPort = preferences.getUShort("mqtt_port", 1883);
   mqttUsername = preferences.getString("mqtt_user", "");
   mqttPassword = preferences.getString("mqtt_pass", "");
   shellyBatteryIp = preferences.isKey("shelly_ip")
     ? preferences.getString("shelly_ip") : "";
-  shellyChargingThreshold = preferences.isKey("shelly_threshold")
-    ? preferences.getFloat("shelly_threshold",
+  shellyChargingThreshold = preferences.isKey(SHELLY_THRESHOLD_KEY)
+    ? preferences.getFloat(SHELLY_THRESHOLD_KEY,
                            DEFAULT_SHELLY_CHARGING_THRESHOLD)
     : DEFAULT_SHELLY_CHARGING_THRESHOLD;
   if (!isfinite(shellyChargingThreshold) ||
@@ -2983,6 +3202,10 @@ void connectWifi() {
       ? preferences.getUChar(("airmask" + index).c_str(), AIR_DISPLAY_DEFAULT)
       : 0;
     monitoredAirDisplayMasks[target] &= AIR_DISPLAY_DEFAULT;
+    if (format == 6 && !preferences.getBool(("aircfg" + index).c_str(), false)) {
+      monitoredRuuviMasks[target] = AIR_FIELDS_DEFAULT;
+      monitoredAirDisplayMasks[target] = 0;
+    }
     if (format != 6) regularCount++;
   }
   ruuviMac = monitoredRuuviCount > 0 ? monitoredRuuvies[0] : "";
@@ -3006,6 +3229,14 @@ void connectWifi() {
     }
     monitoredSenso4sNames[target] =
       truncateUtf8(monitoredSenso4sNames[target], MAX_RUUVI_NAME_LENGTH);
+    String slotKey = "senso_slot" + String(i);
+    int preferredSlot = preferences.isKey(slotKey.c_str())
+      ? preferences.getUChar(slotKey.c_str(), target) : target;
+    int slot = resolveSenso4sSlot(preferredSlot, monitoredSenso4sSlots, target);
+    if (slot != preferredSlot) {
+      Serial.println("Senso4s: invalid or duplicate saved position; using available slot");
+    }
+    monitoredSenso4sSlots[target] = static_cast<uint8_t>(slot);
     monitoredSenso4sReadings[target] = Senso4sReading();
     monitoredSenso4sReadings[target].identifier = identifier;
   }
@@ -3050,9 +3281,8 @@ void setup() {
 
   display.init();
   display.setRotation(0);
-  display.fillScreen(TFT_BLACK);
   display.setTextColor(TFT_WHITE, TFT_BLACK);
-  drawDisplayText("Booting", 120, 150, PanelMono36, TFT_WHITE, MC_DATUM);
+  drawBootingScreen("");
 
   SPI.begin(Config::TOUCH_CLK, Config::TOUCH_MISO, Config::TOUCH_MOSI,
             Config::TOUCHSCREEN_CS);
@@ -3138,6 +3368,12 @@ void loop() {
       millis() - lastDisplayPageChange >= Config::DISPLAY_PAGE_MS) {
     advanceDisplayPage();
   }
+  if (portalMode && !portalSinglePage && !touchCalibrationActive && bootAddressUntil == 0 &&
+      millis() - lastDisplayPageChange >= Config::DISPLAY_PAGE_MS) {
+    portalDisplayPage++;
+    lastDisplayPageChange = millis();
+    drawSetupPortalPage();
+  }
 
   if (!portalMode && bootAddressUntil == 0 &&
       millis() - lastClockCheck >= 1000) {
@@ -3145,8 +3381,7 @@ void loop() {
     int clockPage = clockPageIndex();
     if (displayPageIndex == clockPage) {
       drawTimeValue();
-      drawDateValue();
-      drawClockBottom();
+      drawClockDetails();
     }
   }
 
