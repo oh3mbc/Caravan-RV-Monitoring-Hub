@@ -6,6 +6,7 @@ Firmware for the ESP32-2432S028R 2.8-inch "Cheap Yellow Display" (CYD). It combi
 
 - ILI9341 240 x 320 TFT dashboard
 - RuuviTag, Ruuvi Air, and unencrypted BTHome v2 BLE sensor support
+- Senso4s Basic and Plus gas scale monitoring: gas percentage and scale battery for two cylinders (Gas L and Gas R), read passively over BLE
 - Local battery-voltage polling from a Gen1 Shelly UNI
 - Unified nearby-device scanning and selection for supported sensors and Senso4s gas scales
 - UniFi Protect privacy control using BLE, Classic Bluetooth, or IP ping presence
