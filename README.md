@@ -228,4 +228,4 @@ Manual mode persists across restarts and suspends presence-based changes until *
 
 ## Testing Status
 
-All tests have passed except Senso4s support with real hardware.
+All tests have passed. Senso4s monitoring has been checked with one real scale in the **Gas L** position; two scales at once have not been tested.
