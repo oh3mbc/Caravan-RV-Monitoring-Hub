@@ -19,11 +19,11 @@ Firmware for the ESP32-2432S028R 2.8-inch "Cheap Yellow Display" (CYD). It combi
 <p align="center">
   <img src="images/booting.jpg" alt="Startup screen" width="220">
   <img src="images/got-ip.jpg" alt="Startup screen showing the hub's IP address" width="220">
-  <img src="images/clock.jpg" alt="Clock page showing the time, date, and weekday" width="220">
-  <img src="images/environment-sensors.jpg" alt="Environment sensor readings" width="220">
   <img src="images/air-quality.jpg" alt="Air quality page" width="220">
+  <img src="images/environment-sensors.jpg" alt="Environment sensor readings" width="220">
   <img src="images/resources.jpg" alt="Gas levels and RV battery voltage" width="220">
   <img src="images/camera-privacy.jpg" alt="UniFi Protect camera privacy controls" width="220">
+  <img src="images/clock.jpg" alt="Clock page showing the time, date, and weekday" width="220">
 </p>
 
 ## Hardware
